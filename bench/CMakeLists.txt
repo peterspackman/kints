@@ -1,0 +1,30 @@
+CPMAddPackage(NAME nlohmann_json GITHUB_REPOSITORY nlohmann/json VERSION 3.11.3
+              OPTIONS "JSON_BuildTests OFF")
+kint_device_sources(df_bench.cpp)
+add_executable(kint_df_bench df_bench.cpp)
+target_link_libraries(kint_df_bench PRIVATE kint nlohmann_json::nlohmann_json)
+target_compile_definitions(kint_df_bench PRIVATE
+  KINT_BENCH_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+kint_device_sources(gemm_bench.cpp)
+add_executable(kint_gemm_bench gemm_bench.cpp)
+target_link_libraries(kint_gemm_bench PRIVATE kint)
+kint_device_sources(cosx_bench.cpp)
+add_executable(kint_cosx_bench cosx_bench.cpp)
+target_link_libraries(kint_cosx_bench PRIVATE kint nlohmann_json::nlohmann_json)
+target_compile_definitions(kint_cosx_bench PRIVATE
+  KINT_BENCH_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+if(TARGET cint)
+  kint_device_sources(ints_bench.cpp)
+  add_executable(kint_ints_bench ints_bench.cpp)
+  target_link_libraries(kint_ints_bench PRIVATE kint cint nlohmann_json::nlohmann_json)
+  target_include_directories(kint_ints_bench PRIVATE ${PROJECT_SOURCE_DIR}/tests
+    $<TARGET_PROPERTY:cint,SOURCE_DIR>/include $<TARGET_PROPERTY:cint,BINARY_DIR>/include)
+  target_compile_definitions(kint_ints_bench PRIVATE KINT_BENCH_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  find_package(OpenMP REQUIRED)
+  target_link_libraries(kint_ints_bench PRIVATE OpenMP::OpenMP_CXX)
+endif()
+kint_device_sources(xc_bench.cpp)
+add_executable(kint_xc_bench xc_bench.cpp)
+target_link_libraries(kint_xc_bench PRIVATE kint nlohmann_json::nlohmann_json)
+target_compile_definitions(kint_xc_bench PRIVATE
+  KINT_BENCH_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

@@ -1,0 +1,378 @@
+#include "df/metric_ridge.h"
+#include "host/common.h"
+#include <algorithm>
+#include <kint/df.h>
+#include <kint/eri.h>
+#include <kint/integrals.h>
+#include <kint/linalg.h>
+#include <kint/ozaki.h>
+#include <stdexcept>
+
+// kint::host::TwoElectron: four-centre J/K, the gradients and the DF pieces.
+namespace kint::host {
+
+using namespace detail;
+
+struct TwoElectron::Impl {
+  kint::Basis ao;
+  // built on first use: its Schwarz bounds cover every shell pair; and one
+  // for the last long-range omega
+  mutable std::unique_ptr<kint::ERIPlan> eri_plan, lr_plan;
+  mutable double lr_omega{0.0};
+  const kint::ERIPlan &eri(double omega = 0.0) const {
+    auto &p = omega != 0.0 ? lr_plan : eri_plan;
+    if (omega != 0.0 && lr_omega != omega)
+      p.reset();
+    if (!p) {
+      p = std::make_unique<kint::ERIPlan>(ao, 1e-15, omega);
+      p->set_gradient_fp32(fp32);
+      p->set_jk_fp32(fp32_jk);
+      if (omega != 0.0)
+        lr_omega = omega;
+    }
+    return *p;
+  }
+  std::unique_ptr<kint::IntegralPlan> plan;
+  kint::Basis aux;
+  std::vector<Shell> aux_shells;
+  bool aux_pure{true};
+  double fp32{0.0}, fp32_jk{0.0};
+  kint::Basis aux_range(int s0, int s1) const;
+};
+
+bool TwoElectron::available() { return true; }
+
+TwoElectron::TwoElectron(const std::vector<Shell> &ao, bool pure) {
+  initialize();
+  m_impl = std::make_unique<Impl>();
+  m_impl->ao = to_basis(ao, pure);
+  m_impl->plan = std::make_unique<kint::IntegralPlan>(m_impl->ao);
+}
+TwoElectron::~TwoElectron() = default;
+int TwoElectron::nbf() const { return m_impl->ao.nbf(); }
+void TwoElectron::overlap(double *S) const {
+  const int n = nbf();
+  Kokkos::deep_copy(HostMatrix(S, n, n), m_impl->plan->overlap());
+}
+
+void TwoElectron::jk(const double *D, double *J, double *K, double threshold, double omega) const {
+  std::vector<double *> Jv, Kv;
+  if (J)
+    Jv.push_back(J);
+  if (K)
+    Kv.push_back(K);
+  jk(std::vector<const double *>{D}, Jv, Kv, threshold, omega);
+}
+
+void TwoElectron::jk(const std::vector<const double *> &D, const std::vector<double *> &J,
+                     const std::vector<double *> &K, double threshold, double omega) const {
+  const int n = nbf();
+  std::vector<kint::Matrix> Dm, Jm, Km;
+  for (const double *p : D)
+    Dm.push_back(in_matrix(p, n, n));
+  // the results: the caller's arrays on host backends, device arrays copied
+  // back otherwise
+  auto out = [&](double *p) {
+    if constexpr (std::is_same_v<MemSpace, Kokkos::HostSpace>)
+      return kint::Matrix(p, n, n);
+    else
+      return kint::Matrix(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::out"), n, n);
+  };
+  for (double *p : J)
+    Jm.push_back(out(p));
+  for (double *p : K)
+    Km.push_back(out(p));
+  m_impl->eri(omega).jk(Dm, Jm, Km, threshold);
+  if constexpr (!std::is_same_v<MemSpace, Kokkos::HostSpace>) {
+    for (size_t s = 0; s < J.size(); ++s)
+      Kokkos::deep_copy(HostMatrix(J[s], n, n), Jm[s]);
+    for (size_t s = 0; s < K.size(); ++s)
+      Kokkos::deep_copy(HostMatrix(K[s], n, n), Km[s]);
+  }
+}
+
+void TwoElectron::set_gradient_fp32(double fp32_below) {
+  m_impl->fp32 = fp32_below;
+  if (m_impl->eri_plan)
+    m_impl->eri_plan->set_gradient_fp32(fp32_below);
+  if (m_impl->lr_plan)
+    m_impl->lr_plan->set_gradient_fp32(fp32_below);
+}
+
+void TwoElectron::set_jk_fp32(double fp32_below) {
+  m_impl->fp32_jk = fp32_below;
+  if (m_impl->eri_plan)
+    m_impl->eri_plan->set_jk_fp32(fp32_below);
+  if (m_impl->lr_plan)
+    m_impl->lr_plan->set_jk_fp32(fp32_below);
+}
+
+void TwoElectron::jk_gradient(const double *DJ, const std::vector<const double *> &DK, double jf,
+                              double kf, double *grad, double threshold, double omega) const {
+  const int n = nbf(), nsh = m_impl->ao.nshells();
+  std::vector<kint::Matrix> dk;
+  for (const double *p : DK)
+    dk.push_back(in_matrix(p, n, n));
+  const auto g = m_impl->eri(omega).jk_gradient(in_matrix(DJ, n, n), dk, jf, kf, threshold);
+  Kokkos::deep_copy(HostMatrix(grad, nsh, 3), g);
+}
+
+void TwoElectron::one_electron_gradient(const double *W, const double *P,
+                                        const std::vector<std::array<double, 4>> &charges,
+                                        double *grad) const {
+  const int n = nbf();
+  std::vector<kint::PointCharge> q;
+  for (const auto &c : charges)
+    q.push_back({c[0], {c[1], c[2], c[3]}});
+  const auto g = m_impl->plan->one_electron_gradient(in_matrix(W, n, n), in_matrix(P, n, n), q);
+  Kokkos::deep_copy(HostMatrix(grad, g.extent(0), 3), g);
+}
+
+void TwoElectron::set_aux(const std::vector<Shell> &aux, bool pure) {
+  m_impl->aux_shells = aux;
+  m_impl->aux_pure = pure;
+  m_impl->aux = to_basis(aux, pure);
+}
+int TwoElectron::naux() const { return m_impl->aux.nbf(); }
+int TwoElectron::aux_nshells() const { return int(m_impl->aux_shells.size()); }
+std::vector<int> TwoElectron::aux_offsets() const {
+  std::vector<int> off{0};
+  for (const auto &s : m_impl->aux_shells)
+    off.push_back(off.back() + (m_impl->aux_pure ? 2 * s.l + 1 : (s.l + 1) * (s.l + 2) / 2));
+  return off;
+}
+
+kint::Basis TwoElectron::Impl::aux_range(int s0, int s1) const {
+  if (s0 < 0 || s1 > int(aux_shells.size()) || s0 >= s1)
+    throw std::invalid_argument("kint::host::TwoElectron: aux shell range");
+  return to_basis({aux_shells.begin() + s0, aux_shells.begin() + s1}, aux_pure);
+}
+
+void TwoElectron::coulomb_3c(int s0, int s1, double *out) const {
+  const auto aux = m_impl->aux_range(s0, s1);
+  const int n = nbf();
+  if constexpr (std::is_same_v<MemSpace, Kokkos::HostSpace>) {
+    m_impl->plan->coulomb_3c(aux, kint::Tensor3(out, n, n, aux.nbf()));
+  } else {
+    kint::Tensor3 t(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c"), n, n,
+                    aux.nbf());
+    m_impl->plan->coulomb_3c(aux, t);
+    Kokkos::deep_copy(Kokkos::View<double ***, Kokkos::LayoutLeft, Kokkos::HostSpace,
+                                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>(out, n, n, aux.nbf()),
+                      t);
+  }
+}
+
+void TwoElectron::coulomb_3c_gradient(const double *G, int s0, int s1, double *grad) const {
+  const auto aux = m_impl->aux_range(s0, s1);
+  const int n = nbf();
+  const auto g =
+      m_impl->plan->coulomb_3c_gradient(aux, in_tensor(G, n, n, aux.nbf()), m_impl->fp32);
+  Kokkos::deep_copy(HostMatrix(grad, g.extent(0), 3), g);
+}
+
+namespace {
+// y[b][i][P] = x[i][b][P], x ni x nb x np
+void permute_01(const double *x, double *y, int ni, int nb, int np) {
+  const size_t nib = size_t(ni) * nb;
+  Kokkos::parallel_for(
+      "kint::host::permute", Range<>(0, nib * np), KOKKOS_LAMBDA(const size_t w) {
+        const size_t P = w / nib, r = w % nib, b = r % nb, i = r / nb;
+        y[w] = x[i + ni * b + nib * P];
+      });
+}
+} // namespace
+
+namespace {
+// T^P = C^T (..|P) C for the aux shells of `aux` (one chunk) into T
+// (o x o x their functions, backend memory)
+// Backend scratch for the MO three-centre transforms of up to nf aux
+// functions at once: one allocation reused over every chunk (device
+// allocations synchronise, and cost more than the GEMMs at these sizes).
+struct Mo3cWork {
+  static constexpr size_t ozaki_bytes = size_t(512) << 20;
+  Kokkos::View<double *, MemSpace> big, a, b; // n n nf, o n nf, o n nf
+  mutable Workspace ws;                       // the Ozaki products' operands
+  Mo3cWork(int n, int o, int nf)
+      : big(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c"), size_t(n) * n * nf),
+        a(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c_a"), size_t(o) * n * nf),
+        b(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c_b"), size_t(o) * n * nf),
+        ws(device_fp64_weak ? ozaki_bytes : 0) {}
+};
+
+// C = op(A) B: on devices with weak fp64, above 2e10 flops and k >= 256 by
+// the Ozaki scheme with 16 moduli (~fp64 accuracy), op(A) prepared once and
+// B and C taken in column chunks that fit ws; else a native GEMM. (Below
+// k ~ 256 the 16 int32 partial products per element cost more traffic
+// than the fp64 arithmetic they replace.)
+void gemm_big(linalg::Op ta, int m, int n, int k, const double *A, int lda, const double *B,
+              int ldb, double *C, int ldc, Workspace &ws) {
+  constexpr int nmod = 16;
+  if (!device_fp64_weak || k < 256 || 2.0 * m * double(n) * k <= 2e10) {
+    linalg::gemm(ta, linalg::Op::N, m, n, k, 1.0, A, lda, B, ldb, 0.0, C, ldc);
+    return;
+  }
+  Workspace::Frame frame(ws);
+  const int bits = ozaki::bits_for(nmod, k);
+  const auto a = ozaki::prepare_left(ta, m, k, A, lda, nmod, bits, &ws);
+  // workspace per 1024 columns, with room for alignment
+  const size_t per = ozaki::operand_bytes(1024, k, nmod) + ozaki::gemm_bytes(m, 1024, nmod) + 1024;
+  const int nc = std::max(4, int(std::min<size_t>(n, ws.available() / per * 1024)) & ~3);
+  for (int j0 = 0; j0 < n; j0 += nc) {
+    const int w = std::min(nc, n - j0);
+    Workspace::Frame chunk(ws);
+    const auto b =
+        ozaki::prepare_right(linalg::Op::N, k, w, B + size_t(j0) * ldb, ldb, nmod, bits, &ws);
+    ozaki::gemm(a, b, 1.0, 0.0, C + size_t(j0) * ldc, ldc, &ws);
+  }
+}
+
+void mo_3c(const kint::IntegralPlan &plan, const kint::Basis &aux, const kint::Matrix &Cd, int o,
+           double *T, const Mo3cWork &w, double omega = 0.0) {
+  using linalg::Op;
+  const int n = int(Cd.extent(0)), nf = aux.nbf();
+  kint::Tensor3 t(w.big.data(), n, n, nf);
+  plan.coulomb_3c(aux, t, omega);
+  // Z[i][b][P] = sum_a C_ai (ab|P), into Z[b][i][P] (in t), then
+  // T[j][i][P] = sum_b C_bj Z[b][i][P]: T^P is symmetric
+  double *z = w.a.data();
+  gemm_big(Op::T, o, n * nf, n, Cd.data(), n, t.data(), n, z, o, w.ws);
+  permute_01(z, t.data(), o, n, nf);
+  gemm_big(Op::T, o, o * nf, n, Cd.data(), n, t.data(), n, T, o, w.ws);
+}
+
+// sum_P G^P d(..|P) with G^P = C c^P C^T for one chunk of aux shells, c
+// (o x o x their functions) in backend memory
+kint::Matrix mo_3c_gradient(const kint::IntegralPlan &plan, const kint::Basis &aux,
+                            const kint::Matrix &Cd, int o, const double *c, double fp32,
+                            const Mo3cWork &w, double omega = 0.0) {
+  using linalg::Op;
+  const int n = int(Cd.extent(0)), nf = aux.nbf();
+  // Y[a][j][P] = sum_i C_ai c^P_ij, into Y[j][a][P], then
+  // G[b][a][P] = sum_j C_bj Y[j][a][P], the transpose of G^P (the gradient
+  // takes both orders of each pair)
+  double *y = w.a.data(), *yt = w.b.data();
+  gemm_big(Op::N, n, o * nf, o, Cd.data(), n, c, o, y, n, w.ws);
+  permute_01(y, yt, n, o, nf);
+  kint::Tensor3 G(w.big.data(), n, n, nf);
+  gemm_big(Op::N, n, n * nf, o, Cd.data(), n, yt, o, G.data(), n, w.ws);
+  return plan.coulomb_3c_gradient(aux, G, fp32, omega);
+}
+} // namespace
+
+void TwoElectron::coulomb_3c_mo(const double *C, int o, int s0, int s1, double *T) const {
+  const auto aux = m_impl->aux_range(s0, s1);
+  const auto Cd = in_matrix(C, nbf(), o);
+  Kokkos::View<double *, MemSpace> td(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::T"), size_t(o) * o * aux.nbf());
+  mo_3c(*m_impl->plan, aux, Cd, o, td.data(), Mo3cWork(nbf(), o, aux.nbf()));
+  Kokkos::deep_copy(
+      Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+          T, td.extent(0)),
+      td);
+}
+
+void TwoElectron::coulomb_3c_mo_gradient(const double *C, int o, const double *c, int s0, int s1,
+                                         double *grad) const {
+  const auto aux = m_impl->aux_range(s0, s1);
+  const auto cd = in_matrix(c, o, o * aux.nbf());
+  const auto g = mo_3c_gradient(*m_impl->plan, aux, in_matrix(C, nbf(), o), o, cd.data(),
+                                m_impl->fp32, Mo3cWork(nbf(), o, aux.nbf()));
+  Kokkos::deep_copy(HostMatrix(grad, g.extent(0), 3), g);
+}
+
+bool TwoElectron::df_exchange_gradient(const double *C, int o, double *grad, int ozaki_moduli,
+                                       double omega, double metric_ridge,
+                                       const double *ridge_scale) const {
+  using linalg::Op;
+  const auto &im = *m_impl;
+  const int n = nbf(), na = naux(), nsh = im.ao.nshells();
+  const int nsa = aux_nshells();
+  const auto off = aux_offsets();
+  // V = L L^T
+  kint::Matrix L = na ? kint::IntegralPlan::coulomb_2c(im.aux, omega) : kint::Matrix();
+  if (na)
+    kint::detail::add_metric_ridge(L, metric_ridge,
+                                   ridge_scale ? std::vector<double>(ridge_scale, ridge_scale + na)
+                                               : std::vector<double>());
+  if (na && linalg::potrf_lower(na, L.data(), na) != 0)
+    return false;
+  HostMatrix out(grad, nsh + nsa, 3);
+  Kokkos::deep_copy(out, 0.0);
+  if (o == 0 || na == 0)
+    return true;
+  const auto Cd = in_matrix(C, n, o);
+  // aux shell chunks whose n x n x nf integrals and the two o x n x nf
+  // transforms beside them take at most half the memory left free by X
+  // and the Ozaki workspace;
+  // few chunks, as each rebuilds its pair data
+  const size_t oo = size_t(o) * o;
+  const size_t xbytes = oo * na * sizeof(double) + (device_fp64_weak ? Mo3cWork::ozaki_bytes : 0),
+               fb = linalg::free_bytes();
+  const double per = sizeof(double) * (1.0 + 2.0 * o / std::max(n, 1)); // bytes per n n nf entry
+  const size_t budget =
+      std::max<size_t>(size_t(1) << 24, size_t(0.5 * double(fb > xbytes ? fb - xbytes : 0) / per));
+  std::vector<std::pair<int, int>> chunks;
+  for (int s0 = 0; s0 < nsa;) {
+    int s1 = s0 + 1;
+    while (s1 < nsa && size_t(n) * n * (off[s1 + 1] - off[s0]) <= budget)
+      ++s1;
+    chunks.push_back({s0, s1});
+    s0 = s1;
+  }
+  int nfmax = 0;
+  for (const auto &[s0, s1] : chunks)
+    nfmax = std::max(nfmax, off[s1] - off[s0]);
+  const Mo3cWork work(n, o, nfmax);
+  // X = T V^-1, o^2 x naux: X^P = c^P
+  Kokkos::View<double *, MemSpace> X(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::X"), oo * na);
+  for (const auto &[s0, s1] : chunks)
+    mo_3c(*im.plan, im.aux_range(s0, s1), Cd, o, X.data() + oo * off[s0], work, omega);
+  linalg::trsm_lower(linalg::Side::Right, Op::T, int(oo), na, 1.0, L.data(), na, X.data(), int(oo));
+  linalg::trsm_lower(linalg::Side::Right, Op::N, int(oo), na, 1.0, L.data(), na, X.data(), int(oo));
+  L = {};
+  // 2 sum_P G^P d(..|P)
+  for (const auto &[s0, s1] : chunks) {
+    const auto g = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mo_3c_gradient(*im.plan, im.aux_range(s0, s1), Cd, o,
+                                            X.data() + oo * off[s0], im.fp32, work, omega));
+    for (int i = 0; i < nsh; ++i)
+      for (int d = 0; d < 3; ++d)
+        out(i, d) += 2.0 * g(i, d);
+    for (int r = s0; r < s1; ++r)
+      for (int d = 0; d < 3; ++d)
+        out(nsh + r, d) += 2.0 * g(nsh + r - s0, d);
+  }
+  // - sum_PQ (c c^T)_PQ dV_PQ, c c^T = X^T X
+  kint::Matrix M(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::ccT"), na, na);
+  if (ozaki_moduli < 0)
+    ozaki_moduli = device_fp64_weak && 2.0 * na * double(na) * double(oo) > 2e10 ? 16 : 0;
+  if (ozaki_moduli > 0)
+    ozaki::gemm(Op::T, Op::N, na, na, int(oo), 1.0, X.data(), int(oo), X.data(), int(oo), 0.0,
+                M.data(), na, ozaki_moduli);
+  else
+    linalg::gemm(Op::T, Op::N, na, na, int(oo), 1.0, X.data(), int(oo), X.data(), int(oo), 0.0,
+                 M.data(), na);
+  X = {};
+  const auto g2 = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{}, kint::IntegralPlan::coulomb_2c_gradient(im.aux, M, im.fp32, omega));
+  for (int r = 0; r < nsa; ++r)
+    for (int d = 0; d < 3; ++d)
+      out(nsh + r, d) -= g2(r, d);
+  return true;
+}
+
+void TwoElectron::coulomb_2c_gradient(const double *G, double *grad) const {
+  const int na = naux();
+  const auto g =
+      kint::IntegralPlan::coulomb_2c_gradient(m_impl->aux, in_matrix(G, na, na), m_impl->fp32);
+  Kokkos::deep_copy(HostMatrix(grad, g.extent(0), 3), g);
+}
+
+void TwoElectron::coulomb_2c(double *V) const {
+  const int na = naux();
+  Kokkos::deep_copy(HostMatrix(V, na, na), kint::IntegralPlan::coulomb_2c(m_impl->aux));
+}
+
+} // namespace kint::host

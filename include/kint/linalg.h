@@ -1,0 +1,56 @@
+#pragma once
+// Dense linear algebra on MemSpace pointers (column-major), ordered on the
+// Kokkos default execution space instance. Backends: cuBLAS/cuSOLVER,
+// rocBLAS/rocSOLVER, host BLAS/LAPACK.
+#include <kint/core/config.h>
+
+namespace kint::linalg {
+
+enum class Op { N, T };
+
+// How a double-precision GEMM is executed. Emulated uses the vendor's
+// fixed-point (Ozaki-scheme) emulation where available and falls back to
+// native fp64 otherwise.
+enum class Precision { FP64, FP64Emulated };
+
+void gemm(Op ta, Op tb, int m, int n, int k, double alpha, const double *A, int lda,
+          const double *B, int ldb, double beta, double *C, int ldc,
+          Precision prec = Precision::FP64);
+void gemm(Op ta, Op tb, int m, int n, int k, float alpha, const float *A, int lda, const float *B,
+          int ldb, float beta, float *C, int ldc);
+
+// y = alpha op(A) x + beta y
+void gemv(Op ta, int m, int n, double alpha, const double *A, int lda, const double *x, double beta,
+          double *y);
+
+// In-place lower Cholesky factor of a symmetric positive definite matrix.
+// Returns the LAPACK info (0 on success).
+int potrf_lower(int n, double *A, int lda);
+
+// Eigenvalues (ascending, into w) and eigenvectors (overwriting A) of a
+// symmetric matrix, from its lower triangle. Returns the LAPACK info.
+int syevd(int n, double *A, int lda, double *w);
+
+// B := alpha * B * op(L)^-1 with L lower triangular (side = right) or
+// B := alpha * op(L)^-1 * B (side = left).
+enum class Side { Left, Right };
+void trsm_lower(Side side, Op op, int m, int n, double alpha, const double *L, int ldl, double *B,
+                int ldb);
+
+// Exact integer GEMM: C[i + ldc j] = sum_l A[l + lda i] B[l + ldb j]
+// (A stored k x m, i.e. C = A^T B), int8 inputs and int32 output.
+// k, lda and ldb must be multiples of 4.
+void gemm_i8(int m, int n, int k, const int8_t *A, int lda, const int8_t *B, int ldb, int32_t *C,
+             int ldc);
+
+// Last-level cache size of the device (bytes), for blocking.
+size_t cache_bytes();
+
+// Device memory currently free (bytes); host memory available on the
+// host backends.
+size_t free_bytes();
+
+// True when Precision::FP64Emulated actually emulates on this device.
+bool has_fp64_emulation();
+
+} // namespace kint::linalg

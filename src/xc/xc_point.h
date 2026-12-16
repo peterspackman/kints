@@ -1,0 +1,154 @@
+#pragma once
+// A functional's primitive terms at one point, accumulated as libxc's
+// mixing does, and the kernel evaluating them over n points. Included by the
+// per-family evaluation TUs (xc_functional_*.cpp).
+#include "xc/xc_eval.h"
+#include "xc/xc_functionals.h"
+#include "xc/xc_functionals_mgga.h"
+
+namespace kint::detail::xc {
+
+// Energy per particle of one primitive functional (0 if unknown, or of a
+// family above FAM).
+template <bool POL, Family FAM, class T>
+KINT_FN T eps(int id, const Vars<T> &V, double thr, double omega) {
+  switch (id) {
+  case lda_x:
+    return eps_lda_x(V, thr);
+  case lda_c_vwn:
+    return eps_vwn5<POL>(V);
+  case lda_c_vwn_rpa:
+    return eps_vwn_rpa<POL>(V);
+  case lda_c_vwn_3:
+    return eps_vwn3<POL>(V);
+  case lda_c_pw:
+    return eps_lda_c_pw<POL>(V);
+  default:
+    break;
+  }
+  if constexpr (FAM != Family::LDA) {
+    switch (id) {
+    case gga_x_pbe:
+      return eps_gga_x_pbe(V, thr);
+    case gga_x_b88:
+      return eps_gga_x_b88(V, thr);
+    case gga_x_pw91:
+      return eps_gga_x_pw91(V, thr);
+    case gga_c_pbe:
+      return eps_gga_c_pbe<POL>(V);
+    case gga_c_lyp:
+      return eps_gga_c_lyp<POL>(V);
+    case gga_c_p86:
+      return eps_gga_c_p86<POL>(V);
+    case gga_c_pw91:
+      return eps_gga_c_pw91<POL>(V);
+    case hyb_gga_xc_b97:
+      return eps_hyb_gga_xc_b97<POL>(V, thr);
+    case gga_x_ityh:
+      return eps_gga_x_ityh(V, thr, omega);
+    case hyb_gga_xc_wb97:
+    case hyb_gga_xc_wb97x:
+    case hyb_gga_xc_wb97x_v:
+    case hyb_gga_xc_wb97x_d:
+    case hyb_gga_xc_wb97x_d3: {
+      Wb97Params p = wb97_params(id);
+      p.omega = omega;
+      return eps_hyb_gga_xc_wb97<POL>(V, thr, p);
+    }
+    default:
+      break;
+    }
+  }
+  if constexpr (FAM == Family::MGGA) {
+    switch (id) {
+    case mgga_x_tpss:
+      return eps_mgga_x_tpss(V, thr);
+    case mgga_c_tpss:
+      return eps_mgga_c_tpss<POL>(V, thr);
+    case mgga_x_r2scan:
+      return eps_mgga_x_r2scan(V, thr);
+    case mgga_c_r2scan:
+      return eps_mgga_c_r2scan<POL>(V);
+    case hyb_mgga_x_m06_2x:
+      return eps_hyb_mgga_x_m06_2x(V, thr);
+    case mgga_c_m06_2x:
+      return eps_mgga_c_m06_2x<POL>(V, thr);
+    case hyb_mgga_xc_wb97m_v:
+      return eps_hyb_mgga_xc_wb97m_v<POL>(V, thr, omega);
+    default:
+      break;
+    }
+  }
+  return T(0.0);
+}
+
+// One primitive term at a point, accumulated as libxc's mixing does:
+// exc += f eps, vrho += f d(n eps)/drho, vsigma += f d(n eps)/dsigma,
+// vtau += f d(n eps)/dtau. Each term reads its inputs as its own family
+// does in libxc (a GGA term of a meta-GGA functional sees no tau clipping).
+template <bool POL, Family FAM>
+KINT_FN void accumulate(int id, double f, double omega, const double *rho, const double *sigma,
+                        const double *tau, double &exc, double *vrho, double *vsigma,
+                        double *vtau) {
+  constexpr int NS = POL ? 2 : 1, NG = POL ? 3 : 1;
+  constexpr int N = FAM == Family::MGGA ? NS + NG + NS : FAM == Family::GGA ? NS + NG : NS;
+  constexpr Family INPUTS = FAM == Family::LDA ? Family::LDA : Family::GGA;
+  const double thr = dens_threshold(id);
+  const double dens = POL ? rho[0] + rho[1] : rho[0];
+  if (dens < thr)
+    return;
+  Vars<Dual<N>> V;
+  if constexpr (FAM == Family::MGGA) {
+    if (family(id) == Family::MGGA)
+      V = make_vars<POL, Family::MGGA, N>(rho, sigma, tau, thr);
+    else
+      V = make_vars<POL, INPUTS, N>(rho, sigma, tau, thr);
+  } else {
+    V = make_vars<POL, INPUTS, N>(rho, sigma, tau, thr);
+  }
+  const Dual<N> e = eps<POL, FAM>(id, V, thr, omega);
+  const Dual<N> ne = V.n * e;
+  exc += f * e.v;
+  for (int s = 0; s < NS; ++s)
+    vrho[s] += f * ne.d[s];
+  if constexpr (FAM != Family::LDA)
+    for (int k = 0; k < NG; ++k)
+      vsigma[k] += f * ne.d[NS + k];
+  if constexpr (FAM == Family::MGGA)
+    for (int s = 0; s < NS; ++s)
+      vtau[s] += f * ne.d[NS + NG + s];
+}
+
+template <bool POL, Family FAM> struct EvaluateKernel {
+  static constexpr int NS = POL ? 2 : 1, NG = POL ? 3 : 1;
+  static constexpr bool GGA = FAM != Family::LDA, MGGA = FAM == Family::MGGA;
+  Terms t;
+  const double *rho, *sigma, *tau;
+  double *exc, *vrho, *vsigma, *vtau;
+  KINT_FN void operator()(const int i) const {
+    const double *r = rho + size_t(NS) * i;
+    const double *s = GGA ? sigma + size_t(NG) * i : nullptr;
+    const double *ta = MGGA ? tau + size_t(NS) * i : nullptr;
+    double e = 0, vr[NS] = {}, vs[NG] = {}, vt[NS] = {};
+    for (int k = 0; k < t.n; ++k)
+      accumulate<POL, FAM>(t.id[k], t.f[k], t.omega[k], r, s, ta, e, vr, vs, vt);
+    exc[i] = e;
+    for (int q = 0; q < NS; ++q)
+      vrho[size_t(NS) * i + q] = vr[q];
+    if constexpr (GGA)
+      for (int q = 0; q < NG; ++q)
+        vsigma[size_t(NG) * i + q] = vs[q];
+    if constexpr (MGGA)
+      for (int q = 0; q < NS; ++q)
+        vtau[size_t(NS) * i + q] = vt[q];
+  }
+};
+
+template <bool POL, Family FAM>
+void evaluate(const Terms &t, int n, const double *rho, const double *sigma, const double *tau,
+              double *exc, double *vrho, double *vsigma, double *vtau) {
+  Kokkos::parallel_for("kint::xc::functional", Range<>(0, n),
+                       EvaluateKernel<POL, FAM>{t, rho, sigma, tau, exc, vrho, vsigma, vtau});
+}
+
+} // namespace kint::detail::xc

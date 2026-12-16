@@ -1,0 +1,38 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "cpu",
+      "inherits": "base",
+      "displayName": "CPU (OpenMP, -march=native)",
+      "cacheVariables": { "CMAKE_CXX_FLAGS": "-march=native" }
+    },
+    {
+      "name": "cuda",
+      "inherits": "base",
+      "displayName": "NVIDIA GPU (CUDA; Ada sm_89 unless a Kokkos_ARCH_* is given)",
+      "cacheVariables": { "KINT_ENABLE_CUDA": "ON" }
+    },
+    {
+      "name": "hip",
+      "inherits": "base",
+      "displayName": "AMD GPU (HIP; gfx90a unless a Kokkos_ARCH_AMD_* is given)",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "hipcc",
+        "KINT_ENABLE_HIP": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "cpu", "configurePreset": "cpu" },
+    { "name": "cuda", "configurePreset": "cuda" },
+    { "name": "hip", "configurePreset": "hip" }
+  ]
+}

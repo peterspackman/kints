@@ -1,0 +1,68 @@
+#pragma once
+// Seminumerical (chain-of-spheres) exchange. Electron 1 is integrated on a
+// molecular grid, electron 2 analytically:
+//   X = sqrt(w) phi,  F = X D_q,  G_gv = sum_l A_vl(g) F_gl,  K = sym(X^T G)
+// with A_vl(g) the potential of the pair (v l) at grid point g and
+// D_q = S_num^-1 S D (overlap fitting, Izsak & Neese 2011).
+#include <kint/basis.h>
+#include <kint/grid.h>
+#include <memory>
+
+namespace kint {
+
+struct COSXOptions {
+  // The screen's error in K: the (shell pair, grid batch) items skipped have
+  // rigorous bounds on their contributions to K summing to at most
+  // `tolerance` in the Frobenius norm, per build (so |dE| <= |D|_F tolerance
+  // for tr(D K)); 0 skips nothing. A build spends the tolerance on the items
+  // of smallest bound, so it holds whatever the grid and its batching. The
+  // bounds are worst cases: the error measured is typically 1e-4 to 1e-3 of
+  // them.
+  double tolerance{1e-6};
+  bool overlap_fit{true};
+  // Arithmetic of the potential integrals and of G = V F. The GEMMs
+  // F = X D and K = X^T G are fp64 either way: in fp32 they would carry
+  // ~5e-8 relative into K, 1e-5 Eh for a 70-atom exchange energy.
+  enum class Precision { FP32, FP64 } precision{Precision::FP32};
+  // Device memory for the per-chunk X, F, G (points per chunk follow).
+  size_t workspace_limit{size_t(1) << 30};
+};
+
+class COSXPlan {
+public:
+  COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts = {});
+  ~COSXPlan();
+  COSXPlan(COSXPlan &&) noexcept;
+  COSXPlan &operator=(COSXPlan &&) noexcept;
+
+  // K_mn = sum_lk D_lk (ml|nk) for a symmetric D (density or density change:
+  // incremental = true, which screens alike; a caller summing n incremental
+  // builds has their errors add up, to at most n tolerance). omega > 0: the
+  // long-range operator erf(omega r12) / r12 in place of 1 / r12 (the
+  // Coulomb screening bounds it).
+  void K(const Matrix &D, Matrix &K, bool incremental = false, double omega = 0.0) const;
+
+  // Gradient of sum_s tr(D_s K[D_s]) for symmetric densities D_s, with the
+  // grid's points moving with their atoms (partition weights included) and
+  // the overlap fit's S_num^-1 S differentiated: per shell centre, then per
+  // grid atom, [nshell + natom, 3].
+  // A shell pair is skipped on a batch when its charge bound times the
+  // largest |F| of each of its shells there is below threshold. omega > 0:
+  // the long-range operator, as for K.
+  Matrix gradient(const std::vector<Matrix> &D, double threshold = 1e-11, double omega = 0.0) const;
+
+  int nshell_pairs() const;
+  int chunk_points() const;
+  struct Timings {
+    double collocation{0}, fock_f{0}, screen{0}, esp{0}, contract{0}, total{0};
+    double pairs_evaluated{0}; // fraction of (pair, batch) evaluated
+  };
+  // Stage timings of the last K call when profiling is on (KINT_PROFILE).
+  const Timings &last_timings() const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+} // namespace kint

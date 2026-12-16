@@ -1,0 +1,313 @@
+#pragma once
+// Host-only interface to kint: plain shell data in, dense column-major
+// matrices (host memory) out. Nothing here needs Kokkos or the device
+// toolchain, so a caller links kint::host without compiling device code.
+#include <array>
+#include <kint/ecp.h>
+#include <memory>
+#include <vector>
+
+namespace kint::host {
+
+// Functions are sum_i c_i x^a y^b z^c exp(-e_i r^2) (Cartesian) or
+// sum_i c_i r^l Y_lm exp(-e_i r^2) (pure, m = -l..l), with the caller's c_i
+// and centres in bohr. Orders follow occ/libcint.
+struct Shell {
+  int l{0};
+  std::array<double, 3> center{0, 0, 0};
+  std::vector<double> exponents;
+  std::vector<double> coefficients;
+};
+
+struct Atom {
+  int Z{0};
+  std::array<double, 3> r{0, 0, 0}; // bohr
+};
+
+// Starts the device runtime if the caller has not; it is shut down at exit.
+// Every other entry point calls this, so calling it is optional.
+void initialize();
+
+// Whether this build's device has an fp64 rate that is a small fraction of
+// its fp32 rate (consumer GPUs), where fp32 integrals pay; false on host
+// backends and on devices with full-rate fp64.
+bool fp64_weak();
+
+struct Options {
+  // COSX exchange: grid level (1-3), shell-pair screening threshold,
+  // fp32 integrals (fp64-accumulated), overlap-fitted (Neese) projector.
+  int cosx_level{1};
+  // bound on the Frobenius norm of COSX screening error in each K
+  double cosx_tolerance{1e-6};
+  bool cosx_fp32{true};
+  bool cosx_overlap_fit{true};
+  // Density fitting: shell-pair screening threshold, and the ridge added to
+  // the long-range metric's diagonal relative to its largest (DFOptions).
+  double df_pair_threshold{1e-12};
+  double df_lr_ridge{1e-7};
+  // Upper bound on each plan's device workspace.
+  size_t workspace_limit{size_t(1) << 30};
+};
+
+class JK {
+public:
+  JK(const std::vector<Shell> &ao, bool pure, const std::vector<Atom> &atoms, Options opts = {});
+  ~JK();
+  JK(const JK &) = delete;
+  JK &operator=(const JK &) = delete;
+
+  int nbf() const;
+
+  // Overlap matrix of the AO basis (nbf x nbf, column-major).
+  void overlap(double *S) const;
+
+  // Auxiliary basis for density fitting; J and K_df need it. ridge_scale:
+  // the long-range metric's ridge is added in the basis ridge_scale[P] phi_P
+  // (DFOptions).
+  void set_aux(const std::vector<Shell> &aux, bool pure,
+               const std::vector<double> &ridge_scale = {});
+  bool has_aux() const;
+  // Diagonal shift the aux metric needed to factorise (0 if none): see DFPlan.
+  double aux_metric_shift() const;
+
+  // All matrices are nbf x nbf, column-major, in host memory.
+  // J[D]_mn = sum_ls (mn|ls) D_ls, by density fitting.
+  void J(const double *D, double *J) const;
+  // K[C C^T]_mn = sum_i (mi|in) for the nocc columns of C (nbf x nocc).
+  // omega > 0: the long-range operator erf(omega r12) / r12, fitted in its
+  // own metric (a plan kept for the last omega).
+  void K_df(const double *C, int nocc, double *K, double omega = 0.0) const;
+  // K[D]_mn = sum_ls (ml|ns) D_ls by COSX on the current grid level, for a
+  // symmetric D. incremental: D is a density change (each build's screening
+  // error is within cosx_tolerance, so n of them add to at most n times
+  // that). omega > 0: the long-range operator erf(omega r12) / r12.
+  void K_cosx(const double *D, double *K, bool incremental = false, double omega = 0.0) const;
+  // Gradient of sum_s tr(D_s K[D_s]) by COSX on the current grid level, for
+  // symmetric densities D_s, per atom: grad[3 * A + d] (3 x natom,
+  // column-major). The grid moves with the atoms and the overlap fit is
+  // differentiated. A shell pair is skipped on a grid batch when its bound
+  // there falls below threshold. omega as for K_cosx.
+  void cosx_gradient(const std::vector<const double *> &D, double threshold, double *grad,
+                     double omega = 0.0) const;
+  // Switches the COSX grid; plans are kept per level, so switching back is free.
+  void set_cosx_level(int level);
+  int cosx_level() const;
+  int cosx_points() const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+// One-electron operator matrices of an AO basis, nbf x nbf, column-major,
+// host memory. The shell-pair plan is built once.
+class OneElectron {
+public:
+  OneElectron(const std::vector<Shell> &ao, bool pure);
+  ~OneElectron();
+  OneElectron(const OneElectron &) = delete;
+  OneElectron &operator=(const OneElectron &) = delete;
+
+  int nbf() const;
+  void overlap(double *S) const;
+  void kinetic(double *T) const;
+  // -sum_C q_C <a| 1/|r - R_C| |b> for charges (q, x, y, z)
+  void nuclear(const std::vector<std::array<double, 4>> &charges, double *V) const;
+  // <a| (x-Ox)^i (y-Oy)^j (z-Oz)^k |b>, every i+j+k <= order (at most 4):
+  // nbf x nbf x ncomp, components by degree then Cartesian order, the first
+  // the overlap. ncomp = (order+1)(order+2)(order+3)/6.
+  void multipole(int order, const std::array<double, 3> &origin, double *M) const;
+  // <a| U |b> summed over the ECP centres
+  void ecp(const std::vector<EcpCentre> &centres, double *U) const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+// F C = S C e through an orthonormaliser X (X^T S X = 1, nbf x nmo with
+// nmo <= nbf when near-linear dependencies are dropped): C = X V with
+// (X^T F X) V = V e. X stays on the device between solves.
+class Eigensolver {
+public:
+  Eigensolver();
+  ~Eigensolver();
+  Eigensolver(const Eigensolver &) = delete;
+  Eigensolver &operator=(const Eigensolver &) = delete;
+
+  void set_transform(const double *X, int nbf, int nmo);
+  int nbf() const;
+  int nmo() const;
+  // F: nbf x nbf, symmetric. C: nbf x nmo, e: nmo ascending, host memory.
+  void solve(const double *F, double *C, double *e);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+// Dense products of host matrices on the device, buffers kept between calls.
+class Products {
+public:
+  Products();
+  ~Products();
+  Products(const Products &) = delete;
+  Products &operator=(const Products &) = delete;
+
+  // out = A B C, all n x n column-major host matrices; out may alias none of
+  // the inputs.
+  void triple(const double *A, const double *B, const double *C, int n, double *out);
+  // Eigenvalues w (ascending) and orthonormal eigenvectors V of the
+  // symmetric n x n A (lower triangle read).
+  void eigh(const double *A, int n, double *w, double *V);
+  // X = A^-1 B for symmetric positive definite A (n x n) and B (n x m).
+  void spd_solve(const double *A, int n, const double *B, int m, double *X);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+// Exact four-centre electron repulsion: Coulomb and exchange matrices, the
+// gradients of the two-electron energies and the density-fitting gradients.
+// Arrays are host memory throughout; device builds copy them across.
+class TwoElectron {
+public:
+  static bool available();
+  TwoElectron(const std::vector<Shell> &ao, bool pure);
+  ~TwoElectron();
+  TwoElectron(const TwoElectron &) = delete;
+  TwoElectron &operator=(const TwoElectron &) = delete;
+
+  int nbf() const;
+  void overlap(double *S) const;
+  // J_ab = sum_cd (ab|cd) D_cd and K_ab = sum_cd (ac|bd) D_cd for a symmetric
+  // D (n x n); a null J or K is not computed. Quartets with
+  // Q_ab Q_cd max|D| < threshold are skipped. omega > 0, here and in
+  // jk_gradient: the long-range operator erf(omega r12) / r12 (a plan kept
+  // for the last omega).
+  void jk(const double *D, double *J, double *K, double threshold = 1e-12,
+          double omega = 0.0) const;
+  // The same for nd densities at once (each integral computed once): D[s]
+  // into J[s] and K[s]; J or K empty: not computed, else nd of them.
+  void jk(const std::vector<const double *> &D, const std::vector<double *> &J,
+          const std::vector<double *> &K, double threshold = 1e-12, double omega = 0.0) const;
+  // dE/dR for each shell's centre, nshell x 3 column-major, for
+  //   E = jf/2 sum (ab|cd) DJ_ab DJ_cd - kf/2 sum_s sum (ab|cd) DK^s_ac DK^s_bd
+  // over at most two DK.
+  void jk_gradient(const double *DJ, const std::vector<const double *> &DK, double jf, double kf,
+                   double *grad, double threshold = 1e-12, double omega = 0.0) const;
+  // Device gradients (four-, three- and two-centre): quartets whose bound
+  // (Schwarz times the largest coefficient, as for threshold) is below
+  // fp32_below run in fp32, the rest in fp64; 0 (the default): all fp64.
+  void set_gradient_fp32(double fp32_below);
+  // The same for device J and K (bound Q_ab Q_cd max|D|). Their error enters
+  // the energy directly, so this wants a smaller bound than the gradients.
+  void set_jk_fp32(double fp32_below);
+
+  // Gradient of sum_ab P_ab (T_ab + V_ab) - sum_ab W_ab S_ab, V the
+  // attraction of the charges (q, x, y, z) as OneElectron::nuclear, for
+  // symmetric P and W (n x n): per shell then per charge,
+  // (nshell + ncharges) x 3 column-major.
+  void one_electron_gradient(const double *W, const double *P,
+                             const std::vector<std::array<double, 4>> &charges, double *grad) const;
+
+  // Auxiliary basis for the density-fitting integrals; its shells are those
+  // of `aux` in order, so a range of them is a range of aux functions.
+  void set_aux(const std::vector<Shell> &aux, bool pure);
+  int naux() const;
+  int aux_nshells() const;
+  // First aux function of each aux shell, and one past the last.
+  std::vector<int> aux_offsets() const;
+  // (ab|P) for the aux shells [s0, s1): n x n x (their functions).
+  void coulomb_3c(int s0, int s1, double *out) const;
+  // sum_abP G_abP d(ab|P)/dR over the aux shells [s0, s1), G as
+  // n x n x (their functions): per AO shell then per aux shell of the range,
+  // (nshell + s1 - s0) x 3 column-major.
+  void coulomb_3c_gradient(const double *G, int s0, int s1, double *grad) const;
+  // The same through occupied orbitals C (n x o), the integrals never leaving
+  // the backend: T^P = C^T (..|P) C for the aux shells [s0, s1) into T
+  // (o x o x their functions), and the gradient above with
+  // G^P = C c^P C^T (c o x o x their functions).
+  void coulomb_3c_mo(const double *C, int o, int s0, int s1, double *T) const;
+  void coulomb_3c_mo_gradient(const double *C, int o, const double *c, int s0, int s1,
+                              double *grad) const;
+  // The density-fitted exchange-type gradient of occupied orbitals C (n x o),
+  // dE/dR for E = sum_PQ sum_ij T^P_ij (V^-1)_PQ T^Q_ij with
+  // T^P = C^T (..|P) C and V = (P|Q), every step on the backend:
+  //   2 sum_P G^P d(..|P)/dR - sum_PQ (c c^T)_PQ dV_PQ/dR,
+  // c = V^-1 T, G^P = C c^P C^T. Per AO shell then per aux shell,
+  // (nshell + aux_nshells) x 3 column-major. The naux x naux product c c^T
+  // is an Ozaki-scheme GEMM with ozaki_moduli moduli (16 ~ fp64 accuracy)
+  // when that is > 0, native fp64 when 0, and when negative (the default)
+  // Ozaki with 16 only on devices with weak fp64 and for products above
+  // 2e10 flops. False (grad untouched) when V is not positive definite, for
+  // the caller's own metric treatment.
+  // omega > 0: the long-range operator erf(omega r12) / r12, integrals and
+  // metric alike. metric_ridge times the largest diagonal of V is added to
+  // its diagonal, held fixed in the derivative; in the basis
+  // ridge_scale[P] phi_P when that is given (naux values), as DFOptions.
+  bool df_exchange_gradient(const double *C, int o, double *grad, int ozaki_moduli = -1,
+                            double omega = 0.0, double metric_ridge = 0.0,
+                            const double *ridge_scale = nullptr) const;
+  // sum_PQ G_PQ d(P|Q)/dR (G naux x naux), per aux shell, naux shells x 3.
+  void coulomb_2c_gradient(const double *G, double *grad) const;
+  // (P|Q) over the aux basis, naux x naux.
+  void coulomb_2c(double *V) const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+// Exchange-correlation energy and potential of a density functional on the
+// caller's integration grid (kint::XCPlan). Functionals are given as libxc
+// ids with weights; see kint/xc.h for the implemented set.
+class XC {
+public:
+  struct Settings {
+    // Basis functions below this magnitude over a chunk of points are left
+    // out of it.
+    double basis_threshold{1e-12};
+    int chunk_points{8192};
+    // The potential's GEMM, and VV10's pair sums, in fp32 (density,
+    // functional and energy fp64).
+    bool mixed{false};
+    // VV10 nonlocal correlation (kint::xc::NonLocal; b = 0: none), added to
+    // the components: with no components, the nonlocal term alone.
+    double vv10_b{0.0}, vv10_C{0.0};
+    size_t workspace_limit{size_t(1) << 30};
+  };
+  // Whether every (libxc id, weight) term is implemented.
+  static bool supported(const std::vector<std::pair<int, double>> &components);
+  // points: x, y, z, weight (bohr), each on atom point_atom[k].
+  XC(const std::vector<Shell> &ao, bool pure, const std::vector<Atom> &atoms,
+     const std::vector<std::array<double, 4>> &points, const std::vector<int> &point_atom,
+     const std::vector<std::pair<int, double>> &components, Settings settings);
+  ~XC();
+  XC(const XC &) = delete;
+  XC &operator=(const XC &) = delete;
+
+  int nbf() const;
+  // E_xc of one density (the total, unpolarized) or two (alpha and beta spin
+  // densities), and V_xc for each into V; n x n column-major host arrays.
+  double vxc(const std::vector<const double *> &D, const std::vector<double *> &V) const;
+  // The same with a factor L_s of each density, D_s = L_s L_s^T: n x r_s
+  // column-major, given as (pointer, r_s). Used (see XCPlan::vxc) when it
+  // reproduces D_s.
+  double vxc(const std::vector<const double *> &D, const std::vector<double *> &V,
+             const std::vector<std::pair<const double *, int>> &L) const;
+  // E_xc and its nuclear gradient's parts (kint::XCGradient) for the same
+  // densities as vxc: function_terms 3 x n, point_terms 3 x npoints and
+  // energy_density npoints, points in the constructor's order.
+  double gradient(const std::vector<const double *> &D, double *function_terms, double *point_terms,
+                  double *energy_density) const;
+  // Electrons the grid integrates in the last density.
+  double electrons() const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+} // namespace kint::host

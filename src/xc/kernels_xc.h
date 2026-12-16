@@ -1,0 +1,461 @@
+#pragma once
+// Kernels of the XC potential build (xc.cpp): basis values on a chunk of grid
+// points for the chunk's own list of shells, densities from F = X D, and the
+// weighted potential factors W with V = X^T W.
+#include <kint/basis.h>
+#include <kint/core/spherical.h>
+
+namespace kint::detail::xc {
+
+// phi and its derivatives to order DERIV of the chunk's shells at its
+// points: X[q blk + g + ld f] for q = value, d/dx, d/dy, d/dz, then the six
+// second derivatives xx, xy, xz, yy, yz, zz, and f the chunk-local function
+// index. The XC build stacks them (blk = np,
+// ld = nq np), so [X; dX] is one nq np x nf matrix.
+template <int DERIV> struct Collocation {
+  static constexpr int NQ = DERIV == 0 ? 1 : DERIV == 1 ? 4 : 10;
+  Basis::Device bs;
+  bool pure;
+  const double *pts; // x, y, z, w per point, from the chunk's first
+  const int *shell;  // the chunk's shells
+  const int *first;  // their first chunk-local function
+  int ld;
+  size_t blk;
+  double *X;
+
+  // q = 0: phi; 1-3: d/dx, d/dy, d/dz; 4-9: xx, xy, xz, yy, yz, zz
+  template <int L>
+  KINT_FN void shell_values(int g, int col, const double *dd, double R, double dR,
+                            double ddR) const {
+    constexpr int NC = ncart(L);
+    double c[NQ][NC];
+#pragma unroll
+    for (int k = 0; k < NC; ++k) {
+      const auto pw = cart_powers(L, k);
+      const int e[3] = {pw.x, pw.y, pw.z};
+      double m[3][3]; // per axis: x^n, n x^(n-1), n (n-1) x^(n-2)
+      for (int d = 0; d < 3; ++d) {
+        double xn = 1, xn1 = 0, xn2 = 0;
+        for (int i = 0; i < e[d]; ++i) {
+          xn2 = xn1;
+          xn1 = xn;
+          xn *= dd[d];
+        }
+        m[d][0] = xn;
+        m[d][1] = e[d] * xn1;
+        m[d][2] = e[d] * (e[d] - 1) * xn2;
+      }
+      const double P = m[0][0] * m[1][0] * m[2][0];
+      c[0][k] = P * R;
+      if constexpr (DERIV >= 1) {
+        double Pd[3];
+        for (int d = 0; d < 3; ++d) {
+          const int e1 = (d + 1) % 3, e2 = (d + 2) % 3;
+          Pd[d] = m[d][1] * m[e1][0] * m[e2][0];
+          c[1 + d][k] = Pd[d] * R + P * dd[d] * dR;
+        }
+        if constexpr (DERIV >= 2) {
+          // phi_ij = P_ij R + (P_i x_j + P_j x_i) dR + P (x_i x_j ddR + delta_ij dR)
+          constexpr int I[6] = {0, 0, 0, 1, 1, 2}, J[6] = {0, 1, 2, 1, 2, 2};
+          for (int h = 0; h < 6; ++h) {
+            const int i = I[h], j = J[h];
+            double Pij;
+            if (i == j) {
+              const int e1 = (i + 1) % 3, e2 = (i + 2) % 3;
+              Pij = m[i][2] * m[e1][0] * m[e2][0];
+            } else {
+              const int o = 3 - i - j;
+              Pij = m[i][1] * m[j][1] * m[o][0];
+            }
+            c[4 + h][k] = Pij * R + (Pd[i] * dd[j] + Pd[j] * dd[i]) * dR +
+                          P * (dd[i] * dd[j] * ddR + (i == j ? dR : 0.0));
+          }
+        }
+      }
+    }
+    const size_t base = g + size_t(ld) * col;
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+      double *o = X + q * blk + base;
+      to_shell_functions<L>(
+          pure, [&](int k) { return c[q][k]; }, [&](int f, double v) { o[size_t(ld) * f] = v; });
+    }
+  }
+
+  KINT_FN void operator()(const int g, const int k) const {
+    const int s = shell[k];
+    const double dd[3] = {pts[4 * g] - bs.center(s, 0), pts[4 * g + 1] - bs.center(s, 1),
+                          pts[4 * g + 2] - bs.center(s, 2)};
+    const double r2 = dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2];
+    // radial part R, and its first and second r-derivatives over r
+    // (d/dx R = x dR, d2/dx dy R = x y ddR + delta dR)
+    double R = 0, dR = 0, ddR = 0;
+    const int p0 = bs.first_prim(s);
+    for (int p = p0; p < p0 + bs.nprim(s); ++p) {
+      const double a = bs.exponent(p), e = a * r2;
+      if (e < 46.0) {
+        const double t = bs.coefficient(p) * Kokkos::exp(-e);
+        R += t;
+        dR -= 2.0 * a * t;
+        ddR += 4.0 * a * a * t;
+      }
+    }
+    const int col = first[k];
+    switch (bs.l(s)) {
+    case 0:
+      shell_values<0>(g, col, dd, R, dR, ddR);
+      break;
+    case 1:
+      shell_values<1>(g, col, dd, R, dR, ddR);
+      break;
+    case 2:
+      shell_values<2>(g, col, dd, R, dR, ddR);
+      break;
+    case 3:
+      shell_values<3>(g, col, dd, R, dR, ddR);
+      break;
+    case 4:
+      shell_values<4>(g, col, dd, R, dR, ddR);
+      break;
+    default:
+      break;
+    }
+  }
+};
+
+// Kernel families: K = 0 LDA, 1 GGA, 2 meta-GGA.
+
+// Writes rho_s, sigma, grad rho_s and tau_s of point g from its sums acc[s] =
+// (rho_s, grad rho_s / 2, 2 tau_s), in libxc's layout (rho[ns g + s],
+// sigma[3 g + (aa, ab, bb)] or sigma[g], tau[ns g + s]) and
+// grad[(3 s + d) np + g].
+struct DensityOut {
+  int np, ns;
+  double *rho, *sigma, *grad, *tau;
+
+  template <int NV> KINT_FN void finish(int g, const double (&acc)[2][NV]) const {
+    double gr[2][3] = {{0, 0, 0}, {0, 0, 0}};
+    for (int s = 0; s < ns; ++s) {
+      rho[size_t(ns) * g + s] = acc[s][0];
+      if constexpr (NV >= 4)
+        for (int d = 0; d < 3; ++d) {
+          gr[s][d] = 2.0 * acc[s][1 + d];
+          grad[size_t(3 * s + d) * np + g] = gr[s][d];
+        }
+      if constexpr (NV == 5)
+        tau[size_t(ns) * g + s] = 0.5 * acc[s][4];
+    }
+    if constexpr (NV >= 4) {
+      auto dot = [&](int a, int b) {
+        return gr[a][0] * gr[b][0] + gr[a][1] * gr[b][1] + gr[a][2] * gr[b][2];
+      };
+      if (ns == 1) {
+        sigma[g] = dot(0, 0);
+      } else {
+        sigma[3 * size_t(g)] = dot(0, 0);
+        sigma[3 * size_t(g) + 1] = dot(0, 1);
+        sigma[3 * size_t(g) + 2] = dot(1, 1);
+      }
+    }
+  }
+};
+
+// From F = X D_s, or for a meta-GGA F = [X; dX] D_s (F_s at column block s,
+// F[q np + g + ldf f]):
+//   rho_s = sum_f X_f F_f,  grad rho_s = 2 sum_f dX_f F_f,
+//   tau_s = 1/2 sum_f dX_f . (dX D_s)_f
+// with X stacked as in Collocation: X[q np + g + ldx f].
+template <int K> struct Density {
+  static constexpr int NV = K == 0 ? 1 : K == 1 ? 4 : 5; // rho, grad / 2, 2 tau
+  const double *X, *F;
+  int ldx, ldf, nf;
+  DensityOut out;
+
+  // sums over the functions f0, f0 + step, ... of point g into acc[s][v]
+  KINT_FN void partial(int g, int f0, int step, double (&acc)[2][NV]) const {
+    const int np = out.np;
+    for (int s = 0; s < out.ns; ++s) {
+      const double *Fs = F + size_t(ldf) * nf * s;
+      double a[NV] = {};
+      for (int f = f0; f < nf; f += step) {
+        const double *x = X + g + size_t(ldx) * f;
+        const double *fv = Fs + g + size_t(ldf) * f;
+        const double v = fv[0];
+        a[0] += x[0] * v;
+        if constexpr (K >= 1)
+          for (int d = 0; d < 3; ++d)
+            a[1 + d] += x[(1 + d) * np] * v;
+        if constexpr (K == 2)
+          for (int d = 0; d < 3; ++d)
+            a[4] += x[(1 + d) * np] * fv[(1 + d) * np];
+      }
+      for (int v = 0; v < NV; ++v)
+        acc[s][v] = a[v];
+    }
+  }
+
+  KINT_FN void operator()(const int g) const {
+    double acc[2][NV] = {};
+    partial(g, 0, 1, acc);
+    out.finish(g, acc);
+  }
+};
+
+// From a factored density D_s = L_s L_s^T and Y = [X; dX] L (Y[q np + g +
+// ldy k], spin s owning the columns [k0_s, k1_s)):
+//   rho_s = sum_k Y_k^2,  grad rho_s = 2 sum_k Y_k dY_k,
+//   tau_s = 1/2 sum_k |dY_k|^2
+template <int K> struct DensityFactored {
+  static constexpr int NV = K == 0 ? 1 : K == 1 ? 4 : 5;
+  const double *Y;
+  int ldy, k1a, R; // spin a: [0, k1a), spin b: [k1a, R)
+  DensityOut out;
+
+  KINT_FN void partial(int g, int j0, int step, double (&acc)[2][NV]) const {
+    const int np = out.np;
+    for (int s = 0; s < out.ns; ++s) {
+      const int kb = s == 0 ? 0 : k1a, ke = s == 0 ? (out.ns == 1 ? R : k1a) : R;
+      double a[NV] = {};
+      for (int k = kb + j0; k < ke; k += step) {
+        const double *y = Y + g + size_t(ldy) * k;
+        const double v = y[0];
+        a[0] += v * v;
+        if constexpr (K >= 1)
+          for (int d = 0; d < 3; ++d)
+            a[1 + d] += y[(1 + d) * np] * v;
+        if constexpr (K == 2)
+          for (int d = 0; d < 3; ++d)
+            a[4] += y[(1 + d) * np] * y[(1 + d) * np];
+      }
+      for (int v = 0; v < NV; ++v)
+        acc[s][v] = a[v];
+    }
+  }
+
+  KINT_FN void operator()(const int g) const {
+    double acc[2][NV] = {};
+    partial(g, 0, 1, acc);
+    out.finish(g, acc);
+  }
+};
+
+// Either density with a team per P points: S groups of P threads split the
+// sum, and their partial sums are added in group order.
+template <typename Dk> struct DensityTeams {
+  static constexpr int P = 32, S = 8;
+  static constexpr int NV = Dk::NV;
+  using Policy = Teams<P * S>;
+  using Member = typename Policy::member_type;
+  Dk d;
+  KINT_FN static constexpr size_t scratch() { return size_t(S) * P * 2 * NV * sizeof(double); }
+
+  KINT_FN void operator()(const Member &m) const {
+    const int lane = m.team_rank() % P, sub = m.team_rank() / P;
+    const int g = m.league_rank() * P + lane;
+    double *sc = static_cast<double *>(m.team_scratch(0).get_shmem(scratch()));
+    double acc[2][NV] = {};
+    if (g < d.out.np)
+      d.partial(g, sub, S, acc);
+    for (int s = 0; s < 2; ++s)
+      for (int v = 0; v < NV; ++v)
+        sc[((sub * 2 + s) * NV + v) * P + lane] = acc[s][v];
+    m.team_barrier();
+    if (sub == 0 && g < d.out.np) {
+      for (int q = 1; q < S; ++q)
+        for (int s = 0; s < 2; ++s)
+          for (int v = 0; v < NV; ++v)
+            acc[s][v] += sc[((q * 2 + s) * NV + v) * P + lane];
+      d.out.finish(g, acc);
+    }
+  }
+};
+
+// W_s[g + ldw f] = w_g (vrho_s / 2 X_f + v_s . dX_f), with
+// v_s = 2 vsigma_ss grad rho_s + vsigma_ab grad rho_s' (unpolarized:
+// 2 vsigma grad rho), so V_s = X^T W_s + (X^T W_s)^T. For a meta-GGA, W_s is
+// stacked like X with W_s[d np + g + ldw f] = w_g vtau_s / 4 d_d X_f (d = 1,
+// 2, 3), so that V_s = [X; dX]^T W_s + transpose carries
+// w vtau_s / 2 dX_m . dX_n. X stacked as in Collocation. T: W's arithmetic.
+template <int K, typename T> struct Potential {
+  const double *X, *pts, *vrho, *vsigma, *grad, *vtau;
+  int ldx, np, nf, ns, ldw;
+  T *W;
+
+  KINT_FN void operator()(const int g, const int f) const {
+    const double w = pts[4 * g + 3];
+    const double *xp = X + g + size_t(ldx) * f;
+    const double x = xp[0];
+    double dx[3] = {0, 0, 0};
+    if constexpr (K >= 1)
+      for (int d = 0; d < 3; ++d)
+        dx[d] = xp[(1 + d) * np];
+    for (int s = 0; s < ns; ++s) {
+      double v = 0.5 * vrho[size_t(ns) * g + s] * x;
+      if constexpr (K >= 1) {
+        double c[3];
+        if (ns == 1) {
+          for (int d = 0; d < 3; ++d)
+            c[d] = 2.0 * vsigma[g] * grad[size_t(d) * np + g];
+        } else {
+          const double vss = vsigma[3 * size_t(g) + 2 * s], vab = vsigma[3 * size_t(g) + 1];
+          for (int d = 0; d < 3; ++d)
+            c[d] = 2.0 * vss * grad[size_t(3 * s + d) * np + g] +
+                   vab * grad[size_t(3 * (1 - s) + d) * np + g];
+        }
+        v += c[0] * dx[0] + c[1] * dx[1] + c[2] * dx[2];
+      }
+      T *ws = W + size_t(ldw) * nf * s + g + size_t(ldw) * f;
+      ws[0] = T(w * v);
+      if constexpr (K == 2) {
+        const double vt = 0.25 * w * vtau[size_t(ns) * g + s];
+        for (int d = 0; d < 3; ++d)
+          ws[(1 + d) * np] = T(vt * dx[d]);
+      }
+    }
+  }
+};
+
+// The XC gradient's per point and function terms (summed over spins),
+//   c_k(g, mu) = d_k phi_mu B_mu + (d_k phi_mu vr + sum_j d_kj phi_mu f_j) F_mu
+//                + vt sum_j d_kj phi_mu G_j,mu
+// for a GGA, with vr = w vrho_s / 2, f = w (2 vsigma_ss grad rho_s +
+// vsigma_ab grad rho_s'), F = phi D_s and B = W_s D_s (W_s from Potential's
+// value block); a meta-GGA adds vt = w vtau_s / 2 and G_j = d_j phi D_s; for
+// an LDA c_k = d_k phi_mu w vrho_s F_mu. Summed over points they give the
+// orbital gradient of mu's atom, -2 sum_g c(g, mu); summed over functions,
+// what moving point g with its parent atom costs, +2 sum_mu c(g, mu).
+// F_s[q np + g + ldf f] (q = 0, and 1-3 for a meta-GGA), B_s[g + np f],
+// C[k np + g + 3 np f].
+template <int K> struct GradientTerms {
+  const double *X, *F, *B, *pts, *vrho, *vsigma, *grad, *vtau;
+  int ldx, np, nf, ns, ldf;
+  double *C;
+
+  KINT_FN void operator()(const int g, const int f) const {
+    const double w = pts[4 * g + 3];
+    const double *xp = X + g + size_t(ldx) * f;
+    const double dx[3] = {xp[np], xp[2 * np], xp[3 * np]};
+    double c[3] = {0, 0, 0};
+    for (int s = 0; s < ns; ++s) {
+      const double *fs = F + size_t(ldf) * nf * s + g + size_t(ldf) * f;
+      const double Fs = fs[0];
+      if constexpr (K == 0) {
+        const double vr = w * vrho[size_t(ns) * g + s];
+        for (int k = 0; k < 3; ++k)
+          c[k] += dx[k] * vr * Fs;
+      } else {
+        const double vr = 0.5 * w * vrho[size_t(ns) * g + s];
+        double fj[3];
+        if (ns == 1) {
+          for (int d = 0; d < 3; ++d)
+            fj[d] = 2.0 * w * vsigma[g] * grad[size_t(d) * np + g];
+        } else {
+          const double vss = vsigma[3 * size_t(g) + 2 * s], vab = vsigma[3 * size_t(g) + 1];
+          for (int d = 0; d < 3; ++d)
+            fj[d] = w * (2.0 * vss * grad[size_t(3 * s + d) * np + g] +
+                         vab * grad[size_t(3 * (1 - s) + d) * np + g]);
+        }
+        // Hessian xx, xy, xz, yy, yz, zz at q = 4..9
+        const double h[6] = {xp[4 * np], xp[5 * np], xp[6 * np],
+                             xp[7 * np], xp[8 * np], xp[9 * np]};
+        const double hx = h[0] * fj[0] + h[1] * fj[1] + h[2] * fj[2];
+        const double hy = h[1] * fj[0] + h[3] * fj[1] + h[4] * fj[2];
+        const double hz = h[2] * fj[0] + h[4] * fj[1] + h[5] * fj[2];
+        const double Bs = B[size_t(np) * nf * s + g + size_t(np) * f];
+        c[0] += dx[0] * Bs + (dx[0] * vr + hx) * Fs;
+        c[1] += dx[1] * Bs + (dx[1] * vr + hy) * Fs;
+        c[2] += dx[2] * Bs + (dx[2] * vr + hz) * Fs;
+        if constexpr (K == 2) {
+          const double vt = 0.5 * w * vtau[size_t(ns) * g + s];
+          const double G[3] = {fs[np], fs[2 * np], fs[3 * np]};
+          c[0] += vt * (h[0] * G[0] + h[1] * G[1] + h[2] * G[2]);
+          c[1] += vt * (h[1] * G[0] + h[3] * G[1] + h[4] * G[2]);
+          c[2] += vt * (h[2] * G[0] + h[4] * G[1] + h[5] * G[2]);
+        }
+      }
+    }
+    for (int k = 0; k < 3; ++k)
+      C[size_t(k) * np + g + size_t(3) * np * f] = c[k];
+  }
+};
+
+// sum_g C(:, g, f) into Gf[3 fglob + k], a team per function, the sum in the
+// team's fixed order.
+struct FunctionSums {
+  using Policy = Teams<256>;
+  using Member = typename Policy::member_type;
+  const double *C;
+  const int *fmap;
+  int np;
+  double *Gf;
+  KINT_FN void operator()(const Member &t) const {
+    const int f = t.league_rank();
+    const double *Cf = C + size_t(3) * np * f;
+    for (int k = 0; k < 3; ++k) {
+      double s = 0;
+      Kokkos::parallel_reduce(
+          Kokkos::TeamThreadRange(t, np),
+          [&](const int g, double &a) { a += Cf[size_t(k) * np + g]; }, s);
+      Kokkos::single(Kokkos::PerTeam(t), [&]() { Gf[3 * size_t(fmap[f]) + k] += s; });
+    }
+  }
+  // host build: one function per iteration
+  KINT_FN void operator()(const int f) const {
+    const double *Cf = C + size_t(3) * np * f;
+    for (int k = 0; k < 3; ++k) {
+      double s = 0;
+      for (int g = 0; g < np; ++g)
+        s += Cf[size_t(k) * np + g];
+      Gf[3 * size_t(fmap[f]) + k] += s;
+    }
+  }
+};
+
+// sum_f C(:, g, f) into Gp[3 g + k]
+struct PointSums {
+  const double *C;
+  int np, nf;
+  double *Gp;
+  KINT_FN void operator()(const int g) const {
+    double s[3] = {0, 0, 0};
+    for (int f = 0; f < nf; ++f)
+      for (int k = 0; k < 3; ++k)
+        s[k] += C[size_t(k) * np + g + size_t(3) * np * f];
+    for (int k = 0; k < 3; ++k)
+      Gp[3 * size_t(g) + k] = s[k];
+  }
+};
+
+// B = A^T for A m x n (lda), B n x m (ldb), through 32 x 32 tiles in team
+// scratch so both the reads and the writes are coalesced.
+struct Transpose {
+  static constexpr int T = 32, R = 8;
+  using Policy = Teams<T * R>;
+  using Member = typename Policy::member_type;
+  const double *A;
+  int lda, m, n;
+  double *B;
+  int ldb;
+  KINT_FN static constexpr size_t scratch() { return size_t(T) * (T + 1) * sizeof(double); }
+  static int tiles(int m, int n) { return ((m + T - 1) / T) * ((n + T - 1) / T); }
+
+  KINT_FN void operator()(const Member &t) const {
+    const int ntm = (m + T - 1) / T;
+    const int i0 = (t.league_rank() % ntm) * T, j0 = (t.league_rank() / ntm) * T;
+    const int lane = t.team_rank() % T, row = t.team_rank() / T;
+    double *tile = static_cast<double *>(t.team_scratch(0).get_shmem(scratch()));
+    for (int r = row; r < T; r += R) {
+      const int i = i0 + lane, j = j0 + r;
+      if (i < m && j < n)
+        tile[r * (T + 1) + lane] = A[i + size_t(lda) * j];
+    }
+    t.team_barrier();
+    for (int r = row; r < T; r += R) {
+      const int j = j0 + lane, i = i0 + r;
+      if (i < m && j < n)
+        B[j + size_t(ldb) * i] = tile[lane * (T + 1) + r];
+    }
+  }
+};
+
+} // namespace kint::detail::xc
