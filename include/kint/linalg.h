@@ -19,6 +19,12 @@ void gemm(Op ta, Op tb, int m, int n, int k, double alpha, const double *A, int 
 void gemm(Op ta, Op tb, int m, int n, int k, float alpha, const float *A, int lda, const float *B,
           int ldb, float beta, float *C, int ldc);
 
+// C_i = alpha op(A_i) op(B_i) + beta C_i for i < batch, A_i = A + i sa (and
+// likewise B, C): a stride of 0 shares one matrix across the batch.
+void gemm_strided_batched(Op ta, Op tb, int m, int n, int k, double alpha, const double *A,
+                          int lda, long long sa, const double *B, int ldb, long long sb,
+                          double beta, double *C, int ldc, long long sc, int batch);
+
 // y = alpha op(A) x + beta y
 void gemv(Op ta, int m, int n, double alpha, const double *A, int lda, const double *x, double beta,
           double *y);

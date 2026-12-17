@@ -186,6 +186,43 @@ void JK::cosx_gradient(const std::vector<const double *> &D, double threshold, d
   }
 }
 
+void JK::cosx_hessian_terms(const double *Co, int no, const double *B, const double *QxCo,
+                            double threshold, double omega, double *H, double *F,
+                            double *e) const {
+  auto &c = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level);
+  const int n = m_impl->ao.nbf(), n3 = 3 * int(m_impl->atoms.size());
+  auto up = [](const double *p, int r, int cols) {
+    kint::Matrix m(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::hess_in"), r,
+                   cols);
+    if (p && r > 0 && cols > 0)
+      Kokkos::deep_copy(m, ConstHostMatrix(p, r, cols));
+    return m;
+  };
+  const kint::Matrix Cd = up(Co, n, no), Bd = up(B, n, n),
+                     Qd = QxCo ? up(QxCo, n, no * n3) : kint::Matrix();
+  const auto t = c.plan->hessian_terms(Cd, Bd, Qd, m_impl->shell_atom, threshold, omega);
+  Kokkos::deep_copy(HostMatrix(H, n3, n3), t.H);
+  Kokkos::deep_copy(HostMatrix(F, n, 3 * no * n3), t.F);
+  Kokkos::deep_copy(
+      Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+          e, t.e.extent(0)),
+      t.e);
+}
+
+void JK::cosx_grid(double *xyzw, int *atom) const {
+  const auto &g = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level).grid;
+  const auto &d = g.device();
+  auto p = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.points);
+  auto bo = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.batch_offset);
+  auto ba = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.batch_atom);
+  for (size_t i = 0; i < p.extent(0); ++i)
+    for (int k = 0; k < 4; ++k)
+      xyzw[4 * i + k] = p(i, k);
+  for (int b = 0; b + 1 < int(bo.extent(0)); ++b)
+    for (int i = bo(b); i < bo(b + 1); ++i)
+      atom[i] = ba(b);
+}
+
 void JK::set_cosx_level(int level) {
   if (level < 1 || level > 3)
     throw std::invalid_argument("kint::host::JK: COSX grid level must be 1, 2 or 3");

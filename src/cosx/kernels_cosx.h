@@ -37,8 +37,11 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
   int nslab;
   // ND F columns per integral (see CosxEspLaunch): F_d = F + d fstride
   // (leading dimension ldf), G_d = G + d gstride
-  int ldf{0};
+  int ldf{0}, fp{1}; // F's function and point strides
   size_t fstride{0}, gstride{0};
+  bool product{false}; // the screen: charge bound times both shells' maxF against thr
+  int ngroup{1};
+  bool count_work{true};
 
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
   using ListView =
@@ -61,6 +64,8 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
       return cosx_bin(cosx_item_bound(f, sph, n[a], n[b], a == b)) > istar;
     }
     const float *mF = maxF + size_t(bl) * nshell;
+    if (product)
+      return f[0] * mF[a] * mF[b] >= cutoff;
     return f[0] * Kokkos::fmax(mF[a], mF[b]) >= cutoff;
   }
 
@@ -68,15 +73,30 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
   // shell's F and G as Cartesian components.
   static constexpr bool RYS = A == PotAlgo::Rys;
 
+  // league: (batch, segment, column group); group gi takes the ND columns
+  // from gi ND on
   KINT_FN void operator()(const Team &team) const {
+    const int gi = team.league_rank() % ngroup, r = team.league_rank() / ngroup;
+    if (gi == 0) {
+      run(team, r);
+    } else {
+      CosxEspKernel k = *this;
+      k.F = F + size_t(gi) * ND * fstride;
+      k.G = G + size_t(gi) * ND * gstride;
+      k.count_work = false;
+      k.run(team, r);
+    }
+  }
+
+  KINT_FN void run(const Team &team, const int r) const {
     constexpr int NA = RYS ? NCA : NFA;
-    const int seg = team.league_rank() % nseg;
-    const int b = order[b0 + team.league_rank() / nseg], bl = b - b0;
+    const int seg = r % nseg;
+    const int b = order[b0 + r / nseg], bl = b - b0;
     const int s0 = gd.bo[b], np = gd.bo[b + 1] - s0;
     T *Gs = G + seg * slab;
     const double *sd = gd.sphere + 5 * size_t(b);
     const float sph[4] = {float(sd[0]), float(sd[1]), float(sd[2]), float(sd[3])};
-    const float cutoff = float(thr * Kokkos::sqrt(sd[4]));
+    const float cutoff = float(product ? thr : thr * Kokkos::sqrt(sd[4]));
     const int istar = sel ? *sel : 0;
     ListView list(team.team_scratch(0), int(TILE));
     int count = 0;
@@ -119,7 +139,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
               for (int d = 0; d < ND; ++d)
 #pragma unroll
                 for (int i = 0; i < NFA; ++i) {
-                  Fa[d][i] = F[d * fstride + g * (ldf != 0) + ldf * size_t(e.fa + i)];
+                  Fa[d][i] = F[d * fstride + fp * g + ldf * size_t(e.fa + i)];
                   Ga[d][i] = T(0);
                 }
             }
@@ -139,13 +159,13 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
               T f[NFA];
 #pragma unroll
               for (int i = 0; i < NFA; ++i)
-                f[i] = F[g * (ldf != 0) + ldf * size_t(e.fa + i)];
+                f[i] = F[fp * g + ldf * size_t(e.fa + i)];
               from_shell_functions<LA>(
                   PURE, [&](int i) { return f[i]; }, [&](int c, T v) { Fa[c] = v; });
             } else {
 #pragma unroll
               for (int i = 0; i < NFA; ++i)
-                Fa[i] = F[g * (ldf != 0) + ldf * size_t(e.fa + i)];
+                Fa[i] = F[fp * g + ldf * size_t(e.fa + i)];
             }
 #pragma unroll
             for (int i = 0; i < NA; ++i)
@@ -160,7 +180,8 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
       });
       team.team_barrier();
     }
-    Kokkos::single(Kokkos::PerTeam(team), [&]() { work[size_t(b) * nslab + seg] = count; });
+    if (count_work && work)
+      Kokkos::single(Kokkos::PerTeam(team), [&]() { work[size_t(b) * nslab + seg] = count; });
   }
 
   KOKKOS_FORCEINLINE_FUNCTION void flush(T *G, int fa, int g, const T *Ga) const {
@@ -188,7 +209,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
       T f[NFB];
 #pragma unroll
       for (int j = 0; j < NFB; ++j) {
-        f[j] = F[g * (ldf != 0) + ldf * size_t(fb + j)];
+        f[j] = F[fp * g + ldf * size_t(fb + j)];
         Gold[j] = off ? G[g + ld * size_t(fb + j)] : T(0);
       }
       from_shell_functions<LB>(PURE, [&](int j) { return f[j]; }, [&](int c, T v) { Fb[c] = v; });
@@ -293,7 +314,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
         to_shell_functions<LA>(
             PURE, [&](int k) { return tmp[k][j]; }, [&](int i, T v) { blk[i][j] = v; });
       const bool off = fa != fb;
-      const size_t gf = size_t(g) * (ldf != 0);
+      const size_t gf = size_t(g) * fp;
 #pragma unroll
       for (int d = 0; d < ND; ++d) {
         T Fb[NFB];
@@ -328,7 +349,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
     const bool off = fa != fb;
 #pragma unroll
     for (int j = 0; j < NFB; ++j) {
-      Fb[j] = F[g * (ldf != 0) + ldf * size_t(fb + j)];
+      Fb[j] = F[fp * g + ldf * size_t(fb + j)];
       Gold[j] = off ? G[g + ld * size_t(fb + j)] : T(0);
       Gb[j] = T(0);
     }

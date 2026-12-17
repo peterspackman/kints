@@ -10,7 +10,7 @@
 namespace kint::detail {
 
 template <int LA, int LB, typename T, bool PURE, PotAlgo ALGO, int ND>
-void run_cosx_esp_nd(const CosxEspLaunch &a) {
+void run_cosx_esp_nd(const CosxEspLaunch &a, int ngroup) {
   using K = CosxEspKernel<LA, LB, T, PURE, ALGO, ND>;
   K k;
   k.cd = a.cd;
@@ -34,8 +34,11 @@ void run_cosx_esp_nd(const CosxEspLaunch &a) {
   k.g0 = a.g0;
   k.ld = a.ld;
   k.ldf = a.ldf < 0 ? a.ld : a.ldf;
+  k.fp = a.fp;
+  k.product = a.product;
   k.fstride = a.fstride;
   k.gstride = a.gstride;
+  k.ngroup = ngroup;
   k.thr = a.thr;
   k.omega2 = a.omega2;
   k.order = a.order;
@@ -45,12 +48,13 @@ void run_cosx_esp_nd(const CosxEspLaunch &a) {
   k.nseg = Kokkos::min(a.nslab, ntiles);
   k.slab = a.slab;
 #if !KINT_DEVICE
-  if (host_simd()) {
-    CosxEspSimdKernel<LA, LB, T, PURE, ALGO> ks{k, a.boys_f64, a.rys_f64};
-    Kokkos::parallel_for("kint::cosx::esp_simd",
-                         Range<Kokkos::Schedule<Kokkos::Dynamic>>(0, a.nb * k.nseg), ks);
-    return;
-  }
+  if constexpr (ND == 1)
+    if (host_simd() && ngroup == 1) {
+      CosxEspSimdKernel<LA, LB, T, PURE, ALGO> ks{k, a.boys_f64, a.rys_f64};
+      Kokkos::parallel_for("kint::cosx::esp_simd",
+                           Range<Kokkos::Schedule<Kokkos::Dynamic>>(0, a.nb * k.nseg), ks);
+      return;
+    }
 #endif
   // the team strides over a batch's points: at most 256 threads, so the
   // launch bounds give each up to 512 registers on HIP
@@ -58,29 +62,27 @@ void run_cosx_esp_nd(const CosxEspLaunch &a) {
   const int team = !device_build ? 1 : Kokkos::min(TMAX, (a.max_batch + 31) / 32 * 32);
   Kokkos::parallel_for(
       "kint::cosx::esp",
-      Teams<TMAX>(a.nb * k.nseg, team).set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())), k);
+      Teams<TMAX>(a.nb * k.nseg * ngroup, team)
+          .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())),
+      k);
 }
 
-// Several F columns (fp32, non-Rys): groups of COSX_ND per integral, then
-// one at a time.
+// Several F columns (non-Rys classes): groups of COSX_ND per integral, then
+// the rest one per group, each launch's groups side by side in its league.
 template <int LA, int LB, typename T, bool PURE, PotAlgo ALGO>
 void run_cosx_esp_algo(const CosxEspLaunch &a) {
-  if constexpr (std::is_same_v<T, float> && ALGO != PotAlgo::Rys) {
-    int d = 0;
-    for (; d + COSX_ND <= a.nd; d += COSX_ND) {
+  if constexpr (ALGO != PotAlgo::Rys && COSX_ND > 1) {
+    const int ng = a.nd / COSX_ND, rest = a.nd - ng * COSX_ND;
+    if (ng > 0)
+      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, COSX_ND>(a, ng);
+    if (rest > 0) {
       CosxEspLaunch b = a;
-      b.F = static_cast<const T *>(a.F) + d * a.fstride;
-      b.G = static_cast<T *>(a.G) + d * a.gstride;
-      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, COSX_ND>(b);
-    }
-    for (; d < a.nd; ++d) {
-      CosxEspLaunch b = a;
-      b.F = static_cast<const T *>(a.F) + d * a.fstride;
-      b.G = static_cast<T *>(a.G) + d * a.gstride;
-      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(b);
+      b.F = static_cast<const T *>(a.F) + size_t(ng) * COSX_ND * a.fstride;
+      b.G = static_cast<T *>(a.G) + size_t(ng) * COSX_ND * a.gstride;
+      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(b, rest);
     }
   } else {
-    run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(a);
+    run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(a, a.nd);
   }
 }
 

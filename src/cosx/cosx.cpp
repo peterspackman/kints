@@ -327,10 +327,12 @@ void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void 
   L.nb = nb;
   L.g0 = g0;
   L.ld = chunk_ld;
-  L.nslab = nslab;
+  L.nslab = multi.nslab > 0 ? multi.nslab : nslab;
   L.max_batch = grid.max_batch_size();
   L.slab = multi.nd > 1 ? multi.slab : size_t(chunk_ld) * ao.nbf();
   L.ldf = multi.ldf;
+  L.fp = multi.fp;
+  L.product = sc.product;
   L.thr = sc.thr;
   L.omega2 = omega2;
   L.pure = ao.pure();
@@ -340,8 +342,10 @@ void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void 
     L.cd = {cp.pa.data(),   cp.pb.data(),    cp.prim_off.data(),  cp.screen.data(),
             cp.prim.data(), cp.primf.data(), int(cp.pa.extent(0))};
     const size_t nbatch = size_t(grid.nbatches());
-    L.order = multi.nd > 1 ? ident.data() : order.data() + c * nbatch;
+    L.order = multi.nd > 1 || multi.in_order ? ident.data() : order.data() + c * nbatch;
     L.work = work.data() + c * nbatch * nslab;
+    if (L.nslab != nslab)
+      L.work = nullptr;
     L.algo = detail::potential_algo_runtime(la, lb);
     Kokkos::Timer ct;
     auto launch = [&](const detail::CosxEspLaunch &La) {
@@ -354,22 +358,10 @@ void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void 
         });
       });
     };
-    // Rys classes contract per root and so take the columns one at a time
-    if (multi.nd > 1 && L.algo == detail::PotAlgo::Rys) {
-      const size_t es = f32 ? sizeof(float) : sizeof(double);
-      for (int d = 0; d < multi.nd; ++d) {
-        detail::CosxEspLaunch Ld = L;
-        Ld.nd = 1;
-        Ld.F = static_cast<const char *>(Fv) + d * multi.fstride * es;
-        Ld.G = static_cast<char *>(G) + d * multi.gstride * es;
-        launch(Ld);
-      }
-    } else {
-      L.nd = multi.nd;
-      L.fstride = multi.fstride;
-      L.gstride = multi.gstride;
-      launch(L);
-    }
+    L.nd = multi.nd;
+    L.fstride = multi.fstride;
+    L.gstride = multi.gstride;
+    launch(L);
     if (profile && std::getenv("KINT_PROFILE_CLASSES")) {
       ExecSpace().fence();
       std::printf("  esp (%d%d) pairs %6d  %8.3f ms\n", la, lb, int(cp.pa.extent(0)),
@@ -790,12 +782,7 @@ void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double om
     return;
   }
   const int nbatch = im.grid.nbatches();
-  if (im.ident.extent(0) != size_t(nbatch)) {
-    im.ident = Kokkos::View<int *, MemSpace>("kint::cosx::ident", nbatch);
-    auto id = im.ident;
-    Kokkos::parallel_for(
-        "kint::cosx::iota", Range<>(0, nbatch), KOKKOS_LAMBDA(const int i) { id(i) = i; });
-  }
+  im.ensure_ident();
   if (im.bws.capacity() == 0)
     im.bws = Workspace(im.opts.workspace_limit);
   Workspace &ws = im.bws;
@@ -940,6 +927,21 @@ void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double om
     std::printf("COSX K x%d (%d at a time, %d chunks): F and screen %.1f, integrals %.1f, "
                 "contract %.1f ms\n",
                 nd, ng, nchunk, 1e3 * tp[0], 1e3 * tp[1], 1e3 * tp[2]);
+}
+
+namespace {
+struct Iota {
+  Kokkos::View<int *, MemSpace> v;
+  KINT_FN void operator()(const int i) const { v(i) = i; }
+};
+} // namespace
+
+void COSXPlan::Impl::ensure_ident() const {
+  const int nbatch = grid.nbatches();
+  if (ident.extent(0) != size_t(nbatch)) {
+    ident = Kokkos::View<int *, MemSpace>("kint::cosx::ident", nbatch);
+    Kokkos::parallel_for("kint::cosx::iota", Range<>(0, nbatch), Iota{ident});
+  }
 }
 
 void COSXPlan::Impl::reorder_batches() const {

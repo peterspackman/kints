@@ -94,6 +94,16 @@ public:
   // there falls below threshold. omega as for K_cosx.
   void cosx_gradient(const std::vector<const double *> &D, double threshold, double *grad,
                      double omega = 0.0) const;
+  // The COSX exchange Hessian's grid terms on the current level
+  // (kint::COSXPlan::hessian_terms) for the no occupied columns Co (nbf x
+  // no), the overlap fit's B (nbf x nbf) and Q^X C_o (QxCo, nbf x 3 natom
+  // no, or null): H (3 natom x 3 natom), F (nbf x 3 no 3 natom) and the
+  // integrand e per grid point (cosx_grid's order). Device backends only.
+  void cosx_hessian_terms(const double *Co, int no, const double *B, const double *QxCo,
+                          double threshold, double omega, double *H, double *F, double *e) const;
+  // The current level's COSX grid: x, y, z, w per point (4 x npoints,
+  // column-major) and each point's atom.
+  void cosx_grid(double *xyzw, int *atom) const;
   // Switches the COSX grid; plans are kept per level, so switching back is free.
   void set_cosx_level(int level);
   int cosx_level() const;

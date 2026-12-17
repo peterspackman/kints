@@ -61,6 +61,32 @@ public:
   // the long-range operator, as for K.
   Matrix gradient(const std::vector<Matrix> &D, double threshold = 1e-11, double omega = 0.0) const;
 
+  // The grid terms of the second derivatives of the COSX exchange energy
+  // E = sum_g w e(g), e = u.A v + phi^T B phi at each point (u = D phi,
+  // v = D Q^T phi with Q = S_num^-1 S from the overlap fit, else 1; A the
+  // potential integrals there), for D = C_o C_o^T, with the points moving
+  // with their atoms, and the coefficients' derivatives that a CPHF needs:
+  //   H [3 natom][3 natom]: sum_g of the second derivatives of w e with the
+  //     partition weights fixed, and the cross terms of the weights' first
+  //     derivatives with e's (the weights' second derivatives are not in it);
+  //   F [nbf][3 no 3 natom], per coordinate X the columns 3 no X onwards:
+  //     [d(K' C_o)/dX | (K'^X D) C_o | (K'^X D)^T Q C_o] with the K' of the
+  //     grid sum, at fixed Q in the last two, where the first takes the
+  //     derivative Q^X C_o (QxCo [nbf][no 3 natom], empty without the fit);
+  //   e: e(g) at each grid point.
+  // B is the overlap fit's symmetric correction to the integrand (zero
+  // without it). shell_atom: the atom of each shell, as the grid's atoms.
+  // A shell pair is skipped on a batch when its charge bound times the
+  // largest magnitude of the vectors it meets on each of its shells is
+  // below threshold. Device backends only.
+  struct HessianTerms {
+    Matrix H, F;
+    Kokkos::View<double *, MemSpace> e;
+  };
+  HessianTerms hessian_terms(const Matrix &Co, const Matrix &B, const Matrix &QxCo,
+                             const std::vector<int> &shell_atom, double threshold = 1e-11,
+                             double omega = 0.0) const;
+
   int nshell_pairs() const;
   int chunk_points() const;
   struct Timings {

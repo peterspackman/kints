@@ -68,6 +68,15 @@ void gemm(Op ta, Op tb, int m, int n, int k, float alpha, const float *A, int ld
   check(cublasSgemm(handles().blas, op(ta), op(tb), m, n, k, &alpha, A, lda, B, ldb, &beta, C, ldc),
         "sgemm");
 }
+void gemm_strided_batched(Op ta, Op tb, int m, int n, int k, double alpha, const double *A,
+                          int lda, long long sa, const double *B, int ldb, long long sb,
+                          double beta, double *C, int ldc, long long sc, int batch) {
+  if (batch <= 0)
+    return;
+  check(cublasDgemmStridedBatched(handles().blas, op(ta), op(tb), m, n, k, &alpha, A, lda, sa, B,
+                                  ldb, sb, &beta, C, ldc, sc, batch),
+        "dgemm_strided_batched");
+}
 void gemv(Op ta, int m, int n, double alpha, const double *A, int lda, const double *x, double beta,
           double *y) {
   check(cublasDgemv(handles().blas, op(ta), m, n, &alpha, A, lda, x, 1, &beta, y, 1), "dgemv");

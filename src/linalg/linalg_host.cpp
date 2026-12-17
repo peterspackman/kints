@@ -33,6 +33,14 @@ void gemm(Op ta, Op tb, int m, int n, int k, float alpha, const float *A, int ld
   ExecSpace().fence();
   sgemm_(op(ta), op(tb), &m, &n, &k, &alpha, A, &lda, B, &ldb, &beta, C, &ldc);
 }
+void gemm_strided_batched(Op ta, Op tb, int m, int n, int k, double alpha, const double *A,
+                          int lda, long long sa, const double *B, int ldb, long long sb,
+                          double beta, double *C, int ldc, long long sc, int batch) {
+  ExecSpace().fence();
+  for (int i = 0; i < batch; ++i)
+    dgemm_(op(ta), op(tb), &m, &n, &k, &alpha, A + i * sa, &lda, B + i * sb, &ldb, &beta,
+           C + i * sc, &ldc);
+}
 void gemv(Op ta, int m, int n, double alpha, const double *A, int lda, const double *x, double beta,
           double *y) {
   ExecSpace().fence();

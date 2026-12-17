@@ -26,7 +26,7 @@ set(KINT_SOURCES
   linalg/ozaki.cpp)
 if(KINT_DEVICE_BACKEND)
   list(APPEND KINT_SOURCES eri/eri_device.cpp integrals/coulomb_grad_device.cpp
-       cosx/cosx_grad_device.cpp)
+       cosx/cosx_grad_device.cpp cosx/cosx_hess_device.cpp)
 else()
   list(APPEND KINT_SOURCES eri/eri_host.cpp integrals/coulomb_grad_host.cpp
        cosx/cosx_grad_host.cpp)

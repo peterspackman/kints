@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "core/dispatch.h"
 #include "cosx/cosx_plan.h"
 #include "cosx/kernels_collocation.h"
@@ -404,4 +405,11 @@ Matrix COSXPlan::gradient(const std::vector<Matrix> &Ds, double threshold, doubl
   return out;
 }
 
+} // namespace kint
+
+namespace kint {
+COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &, const Matrix &, const Matrix &,
+                                               const std::vector<int> &, double, double) const {
+  throw std::runtime_error("kint::COSXPlan::hessian_terms: device backends only");
+}
 } // namespace kint

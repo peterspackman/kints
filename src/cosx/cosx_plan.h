@@ -19,10 +19,13 @@ struct CosxScreen {
   double thr{0.0};
   const float *nF{nullptr};
   const int *sel{nullptr};
+  bool product{false}; // thr against the charge bound times both shells' maxF
 };
 // Several F columns per integral (CosxEspLaunch::nd), in batch order.
 struct CosxMulti {
-  int nd{1}, ldf{-1};
+  int nd{1}, ldf{-1}, fp{1};
+  int nslab{0};          // 0: the plan's
+  bool in_order{false};  // batches in order (else the plan's launch order)
   size_t fstride{0}, gstride{0}, slab{0};
 };
 } // namespace detail
@@ -54,6 +57,7 @@ struct COSXPlan::Impl {
   // batch order for Multi launches (identity), and the workspace of the
   // several-density K
   mutable Kokkos::View<int *, MemSpace> ident;
+  void ensure_ident() const;
   mutable Workspace bws;
   // Launch order of each class's batches, heaviest first by the previous
   // build's survivor counts (per chunk), and those counts.

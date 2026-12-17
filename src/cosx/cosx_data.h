@@ -85,7 +85,9 @@ struct CosxEspLaunch {
   // point), G_d = G + d gstride with leading dimension ld
   int nd{1};
   int ldf{-1}; // -1: ld
+  int fp{1};   // F's point stride: 0 for the same F at every point
   size_t fstride{0}, gstride{0};
+  bool product{false}; // keep a pair when its charge bound times maxF of both shells reaches thr
 };
 
 // F columns per potential integral in a several-density K
@@ -196,6 +198,29 @@ struct CosxGradDevArgs {
   // atom; each row is owned by one team, the classes added in turn
   Kokkos::View<double ***, Kokkos::LayoutRight, MemSpace> rows;
 };
+
+// The COSX exchange Hessian's derivative-integral kernels of a class
+// (cosx_hess_dev_impl.h), fp64, device backends.
+struct CosxHessIntArgs {
+  CosxClassData cd;
+  const double *ab;  // [nprim][2]
+  const double *pts; // the grid, [npts][4] row-major
+  const int *bo, *batch_atom;
+  const int *first_bf, *shell_atom;
+  const double *boys;
+  const float *maxF; // [chunk batch][nshell]
+  int nshell, b0, nb, g0, np, nbf, natom, team;
+  double thr, omega2;
+  const double *U, *V; // [nbf][np], the chunk's points
+  // derivative products: this class's pairs with a shell on each atom (CSR)
+  const int *atom_off, *atom_pairs;
+  double *TV, *TU; // [3 natom][nbf][np]
+  // second derivatives: a [3 natom]^2 row per (chunk batch, segment)
+  int nseg;
+  double *rows;
+};
+template <int LA, int LB, bool PURE> void launch_cosx_hess_deriv(const CosxHessIntArgs &a);
+template <int LA, int LB, bool PURE> void launch_cosx_hess_second(const CosxHessIntArgs &a);
 
 // The COSX derivative-integral kernel of a class (cosx_grad_dev_impl.h),
 // in the precision a.f32 selects; one explicit instance per class.
