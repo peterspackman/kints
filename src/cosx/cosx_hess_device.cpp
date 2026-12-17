@@ -32,7 +32,8 @@ IV upload(const std::vector<int> &h, const char *name) {
 COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &Bm,
                                                const Matrix &QxCo,
                                                const std::vector<int> &shell_atom_h,
-                                               double threshold, double omega) const {
+                                               double threshold, double omega,
+                                               bool fp32) const {
   using linalg::Op;
   const auto &im = *m_impl;
   const int nbf = im.ao.nbf(), nsh = im.ao.nshells();
@@ -208,11 +209,13 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   // the second derivatives' rows: about a thousand teams per class launch,
   // as far as ~512 MB of rows allow
   const size_t rowsz = size_t(n3) * n3;
+  constexpr int NW = 4; // warps per second-derivative team, a row each
   const int nseg = std::clamp(
       int(std::min<size_t>(1024 / std::max(nbmax, 1),
-                           (size_t(512) << 20) / (sizeof(double) * rowsz * std::max(nbmax, 1)))),
-      1, 32);
-  DV rows = dv("hess_rows", size_t(nbmax) * nseg * rowsz);
+                           (size_t(512) << 20) /
+                               (sizeof(double) * NW * rowsz * std::max(nbmax, 1)))),
+      1, 64);
+  DV rows = dv("hess_rows", size_t(nbmax) * nseg * NW * rowsz);
   const int team = std::min(256, (maxb + 31) / 32 * 32);
 
   double tphase[8] = {};
@@ -324,6 +327,8 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
     L.first_bf = bs.first_bf.data();
     L.shell_atom = d_shell_atom.data();
     L.boys = im.boys.data.data();
+    L.boys_f32 = im.boys.data_f32.data();
+    L.f32 = fp32;
     L.maxF = mF.data();
     L.nshell = nsh;
     L.b0 = b0;
@@ -375,7 +380,7 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
       });
     }
     {
-      const int nr = nb * nseg;
+      const int nr = nb * nseg * NW;
       const double *r = rows.data();
       double *h = Hr.data();
       Kokkos::parallel_for(

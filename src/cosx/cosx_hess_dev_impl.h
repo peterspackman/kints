@@ -16,38 +16,39 @@ namespace kint::detail {
 
 // Per axis, for powers i (on A) and j (on B): e0 = E^(ij), e1 its first B
 // derivative 2b E^(i,j+1) - j E^(i,j-1), and e2 its second.
-template <int LA, int LBX>
-KINT_FN void cosx_axis_vectors(const HermiteE1D<LA, LBX, double> &E, int i, int j, double b2,
-                               double *e0, double *e1, double *e2) {
+template <int LA, int LBX, typename T>
+KINT_FN void cosx_axis_vectors(const HermiteE1D<LA, LBX, T> &E, int i, int j, T b2, T *e0, T *e1,
+                               T *e2) {
   constexpr int NT = LA + LBX + 1;
   for (int t = 0; t < NT; ++t) {
-    const double ej = E(i, j, t);
-    const double ejp = j + 1 <= LBX ? E(i, j + 1, t) : 0.0;
-    const double ejm = j >= 1 ? E(i, j - 1, t) : 0.0;
+    const T ej = E(i, j, t);
+    const T ejp = j + 1 <= LBX ? E(i, j + 1, t) : T(0);
+    const T ejm = j >= 1 ? E(i, j - 1, t) : T(0);
     e0[t] = ej;
-    e1[t] = b2 * ejp - j * ejm;
+    e1[t] = b2 * ejp - T(j) * ejm;
     if (e2) {
-      const double ejp2 = j + 2 <= LBX ? E(i, j + 2, t) : 0.0;
-      const double ejm2 = j >= 2 ? E(i, j - 2, t) : 0.0;
-      e2[t] = b2 * (b2 * ejp2 - (j + 1) * ej) - j * (b2 * ej - (j - 1) * ejm2);
+      const T ejp2 = j + 2 <= LBX ? E(i, j + 2, t) : T(0);
+      const T ejm2 = j >= 2 ? E(i, j - 2, t) : T(0);
+      e2[t] = b2 * (b2 * ejp2 - T(j + 1) * ej) - T(j) * (b2 * ej - T(j - 1) * ejm2);
     }
   }
 }
 
 // sum_tuv ex_t ey_u ez_v R(t + sx, u + sy, v + sz)
-KINT_FN double cosx_hsum(const double *ex, int nx, const double *ey, int ny, const double *ez,
-                         int nz, const double *R, int sx, int sy, int sz) {
-  double s = 0;
+template <typename T>
+KINT_FN T cosx_hsum(const T *ex, int nx, const T *ey, int ny, const T *ez, int nz, const T *R,
+                    int sx, int sy, int sz) {
+  T s = 0;
   for (int t = 0; t < nx; ++t) {
-    const double a = ex[t];
-    if (a == 0.0)
+    const T a = ex[t];
+    if (a == T(0))
       continue;
-    double su = 0;
+    T su = 0;
     for (int u = 0; u < ny; ++u) {
-      const double b = ey[u];
-      if (b == 0.0)
+      const T b = ey[u];
+      if (b == T(0))
         continue;
-      double sv = 0;
+      T sv = 0;
       for (int v = 0; v < nz; ++v)
         sv += ez[v] * R[hermite_index(t + sx, u + sy, v + sz)];
       su += b * sv;
@@ -68,10 +69,50 @@ KINT_FN double cosx_attenuated(double p, double omega2, double &pref) {
   return p;
 }
 
+// one primitive pair at a point in the working precision: the operator's
+// exponent and prefactor, the Hermite integrals R to LR and the E tables
+// (b to LBX) per axis, from the fp64 primitive row and the point
+template <int LR, int LA, int LBX, typename T> struct CosxPrim {
+  T pref, b2;
+  T R[nherm(LR)];
+  HermiteE1D<LA, LBX, T> E[3];
+  template <typename Boys>
+  KINT_FN void compute(const double *pr, double beta, const double *C, double omega2,
+                       const Boys *boys) {
+    double pf = pr[1];
+    const double alpha = cosx_attenuated(pr[0], omega2, pf);
+    pref = T(pf);
+    b2 = T(2.0 * beta);
+    hermite_coulomb<LR, T>(boys, T(alpha), T(pr[2] - C[0]), T(pr[3] - C[1]), T(pr[4] - C[2]), R);
+    const T inv2p = T(0.5 / pr[0]);
+    for (int d = 0; d < 3; ++d)
+      E[d].compute(inv2p, T(pr[5 + d]), T(pr[8 + d]));
+  }
+};
+
+// 21 sums reduced at once
+struct CosxS21 {
+  double v[21];
+  KINT_FN CosxS21 &operator+=(const CosxS21 &o) {
+    for (int i = 0; i < 21; ++i)
+      v[i] += o.v[i];
+    return *this;
+  }
+};
+
+} // namespace kint::detail
+
+template <> struct Kokkos::reduction_identity<kint::detail::CosxS21> {
+  KOKKOS_FORCEINLINE_FUNCTION static kint::detail::CosxS21 sum() { return {}; }
+};
+
+namespace kint::detail {
+
 // TV_c += (dA/dX_c) V and TU_c += (dA/dX_c) U for the coordinates c of one
 // atom: a team per (chunk batch, atom), over the class's pairs with a shell
-// on the atom; each thread owns its points' columns.
-template <int LA, int LB, bool PURE> struct CosxHessDerivKernel {
+// on the atom; each thread owns its points' columns. Real: the integrals'
+// arithmetic (each pair's derivative block applied in fp64).
+template <int LA, int LB, bool PURE, typename Real> struct CosxHessDerivKernel {
   static constexpr int NCA = ncart(LA), NCB = ncart(LB), NAB = NCA * NCB;
   static constexpr int NFA = PURE ? 2 * LA + 1 : NCA, NFB = PURE ? 2 * LB + 1 : NCB;
   static constexpr int L = LA + LB, NT = L + 3;
@@ -104,38 +145,39 @@ template <int LA, int LB, bool PURE> struct CosxHessDerivKernel {
   KINT_FN void pair(int ip, int A, int g, const double *C) const {
     const int sa = k.cd.pa[ip], sb = k.cd.pb[ip];
     const bool onA = k.shell_atom[sa] == A, onB = k.shell_atom[sb] == A;
-    double dB[3][NAB], dC[3][NAB];
+    Real dB[3][NAB], dC[3][NAB];
     for (int d = 0; d < 3; ++d)
       for (int i = 0; i < NAB; ++i)
-        dB[d][i] = dC[d][i] = 0.0;
+        dB[d][i] = dC[d][i] = Real(0);
     for (int q = k.cd.prim_off[ip]; q < k.cd.prim_off[ip + 1]; ++q) {
-      const double *pr = k.cd.prim + 11 * size_t(q);
-      const double p = pr[0], b2 = 2.0 * k.ab[2 * size_t(q) + 1];
-      double pref = pr[1];
-      const double alpha = cosx_attenuated(p, k.omega2, pref);
-      double R[nherm(L + 1)];
-      hermite_coulomb<L + 1, double>(k.boys, alpha, pr[2] - C[0], pr[3] - C[1], pr[4] - C[2], R);
-      HermiteE1D<LA, LB + 1, double> E[3];
-      for (int d = 0; d < 3; ++d)
-        E[d].compute(0.5 / p, pr[5 + d], pr[8 + d]);
+      CosxPrim<L + 1, LA, LB + 1, Real> pq;
+      if constexpr (std::is_same_v<Real, float>)
+        pq.compute(k.cd.prim + 11 * size_t(q), k.ab[2 * size_t(q) + 1], C, k.omega2, k.boys_f32);
+      else
+        pq.compute(k.cd.prim + 11 * size_t(q), k.ab[2 * size_t(q) + 1], C, k.omega2, k.boys);
       for (int ia = 0; ia < NCA; ++ia) {
         const auto ci = cart_powers(LA, ia);
         for (int ib = 0; ib < NCB; ++ib) {
           const auto cj = cart_powers(LB, ib);
           const int I[3] = {ci.x, ci.y, ci.z}, J[3] = {cj.x, cj.y, cj.z};
-          double e0[3][NT], e1[3][NT];
+          Real e0[3][NT], e1[3][NT];
           int n0[3];
           for (int d = 0; d < 3; ++d) {
-            cosx_axis_vectors<LA, LB + 1>(E[d], I[d], J[d], b2, e0[d], e1[d], nullptr);
+            cosx_axis_vectors<LA, LB + 1, Real>(pq.E[d], I[d], J[d], pq.b2, e0[d], e1[d],
+                                                nullptr);
             n0[d] = I[d] + J[d] + 1;
           }
           const int iab = ia * NCB + ib;
-          dB[0][iab] += pref * cosx_hsum(e1[0], n0[0] + 1, e0[1], n0[1], e0[2], n0[2], R, 0, 0, 0);
-          dB[1][iab] += pref * cosx_hsum(e0[0], n0[0], e1[1], n0[1] + 1, e0[2], n0[2], R, 0, 0, 0);
-          dB[2][iab] += pref * cosx_hsum(e0[0], n0[0], e0[1], n0[1], e1[2], n0[2] + 1, R, 0, 0, 0);
+          const Real *R = pq.R;
+          dB[0][iab] +=
+              pq.pref * cosx_hsum(e1[0], n0[0] + 1, e0[1], n0[1], e0[2], n0[2], R, 0, 0, 0);
+          dB[1][iab] +=
+              pq.pref * cosx_hsum(e0[0], n0[0], e1[1], n0[1] + 1, e0[2], n0[2], R, 0, 0, 0);
+          dB[2][iab] +=
+              pq.pref * cosx_hsum(e0[0], n0[0], e0[1], n0[1], e1[2], n0[2] + 1, R, 0, 0, 0);
           for (int d = 0; d < 3; ++d)
-            dC[d][iab] -=
-                pref * cosx_hsum(e0[0], n0[0], e0[1], n0[1], e0[2], n0[2], R, d == 0, d == 1, d == 2);
+            dC[d][iab] -= pq.pref * cosx_hsum(e0[0], n0[0], e0[1], n0[1], e0[2], n0[2], R,
+                                              d == 0, d == 1, d == 2);
         }
       }
     }
@@ -145,7 +187,7 @@ template <int LA, int LB, bool PURE> struct CosxHessDerivKernel {
     for (int d = 0; d < 3; ++d) {
       double X[NAB];
       for (int i = 0; i < NAB; ++i)
-        X[i] = onA ? (onB ? 0.0 : -dB[d][i]) - dC[d][i] : dB[d][i];
+        X[i] = onA ? (onB ? 0.0 : -double(dB[d][i])) - double(dC[d][i]) : double(dB[d][i]);
       double tmp[NCA][NFB], blk[NFA][NFB];
       for (int ia = 0; ia < NCA; ++ia)
         to_shell_functions<LB>(
@@ -179,18 +221,17 @@ template <int LA, int LB, bool PURE> struct CosxHessDerivKernel {
 
 // sum_g sum_ab W_ab d2 A_ab / dX dY, W = w (u_a v_b + v_a u_b) (halved for
 // one shell twice), for X, Y among the pair's centres and the point, which
-// moves with its atom: a team per (chunk batch, segment of the class's
-// pairs), each owning a [3 natom]^2 row; the 21 sums of each pair (B B, B C,
-// C C) reduced over the team through scratch.
-template <int LA, int LB, bool PURE> struct CosxHessSecondKernel {
+// moves with its atom. A team of NW warps per (chunk batch, segment of the
+// class's pairs), a warp per pair with its lanes over the batch's points;
+// the pair's 21 sums (B B, B C, C C) reduced over the lanes, their 3x3
+// blocks added to the warp's own [3 natom]^2 row by the lanes together.
+template <int LA, int LB, bool PURE, typename Real> struct CosxHessSecondKernel {
   static constexpr int NCA = ncart(LA), NCB = ncart(LB), NAB = NCA * NCB;
   static constexpr int NFA = PURE ? 2 * LA + 1 : NCA, NFB = PURE ? 2 * LB + 1 : NCB;
   static constexpr int L = LA + LB, NT = L + 3;
+  static constexpr int NW = 4, LANES = 32;
   CosxHessIntArgs k;
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
-  using Scratch = Kokkos::View<double *, typename ExecSpace::scratch_memory_space,
-                               Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-  static size_t scratch_bytes(int team) { return Scratch::shmem_size(21 * size_t(team + 1)); }
 
   KINT_FN bool keep(int ip, const float *mF) const {
     return k.cd.screen[COSX_SCREEN * size_t(ip)] * mF[k.cd.pa[ip]] * mF[k.cd.pb[ip]] >=
@@ -204,44 +245,31 @@ template <int LA, int LB, bool PURE> struct CosxHessSecondKernel {
     const int per = (k.cd.npairs + k.nseg - 1) / k.nseg;
     const int q0 = seg * per, q1 = Kokkos::min(k.cd.npairs, q0 + per);
     const float *mF = k.maxF + size_t(bl) * k.nshell;
-    const int tid = team.team_rank(), nt = team.team_size();
-    Scratch red(team.team_scratch(0), 21 * size_t(nt + 1));
+    const int w = team.team_rank();
     const int n3 = 3 * k.natom;
-    double *H = k.rows + size_t(row) * n3 * n3;
-    for (int ip = q0; ip < q1; ++ip) {
+    double *H = k.rows + (size_t(row) * NW + w) * n3 * n3;
+    for (int ip = q0 + w; ip < q1; ip += NW) {
       if (!keep(ip, mF))
         continue;
-      double acc[21] = {};
-      for (int t = tid; t < np; t += nt)
-        point(ip, s0 + t, acc);
-      for (int i = 0; i < 21; ++i)
-        red(21 * tid + i) = acc[i];
-      team.team_barrier();
-      if (tid < 21) {
-        double s = 0;
-        for (int r = 0; r < nt; ++r)
-          s += red(21 * r + tid);
-        red(21 * nt + tid) = s;
-      }
-      team.team_barrier();
-      if (tid == 0)
-        add(H, n3, ip, P, &red(21 * nt));
-      team.team_barrier();
+      CosxS21 res;
+      Kokkos::parallel_reduce(
+          Kokkos::ThreadVectorRange(team, np),
+          [&](const int t, CosxS21 &a) { point(ip, s0 + t, a.v); }, Kokkos::Sum<CosxS21>(res));
+      add(team, H, n3, ip, P, res.v);
     }
   }
 
-  // the pair's 3x3 blocks over (A, B, point) to the atoms, the point's to P
-  KINT_FN void add(double *H, int n3, int ip, int P, const double *s) const {
+  // the pair's 3x3 blocks over (A, B, point) to the atoms, the point's to P:
+  // merged over coinciding atoms, then a lane per entry
+  KINT_FN void add(const Team &team, double *H, int n3, int ip, int P, const double *s) const {
     constexpr int sym3[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
     double blk[3][3][3][3]; // [i][j][d][f], i, j: A, B, C
     for (int d = 0; d < 3; ++d)
       for (int f = 0; f < 3; ++f) {
-        const double bb = s[sym3[d][f]], bc = s[6 + 3 * d + f], cb = s[6 + 3 * f + d],
-                     cc = s[15 + sym3[d][f]];
-        blk[1][1][d][f] = bb;
-        blk[1][2][d][f] = bc;
-        blk[2][1][d][f] = cb;
-        blk[2][2][d][f] = cc;
+        blk[1][1][d][f] = s[sym3[d][f]];
+        blk[1][2][d][f] = s[6 + 3 * d + f];
+        blk[2][1][d][f] = s[6 + 3 * f + d];
+        blk[2][2][d][f] = s[15 + sym3[d][f]];
       }
     for (int d = 0; d < 3; ++d)
       for (int f = 0; f < 3; ++f) {
@@ -256,11 +284,28 @@ template <int LA, int LB, bool PURE> struct CosxHessSecondKernel {
         blk[0][0][d][f] = -blk[0][1][d][f] - blk[0][2][d][f];
       }
     const int at[3] = {k.shell_atom[k.cd.pa[ip]], k.shell_atom[k.cd.pb[ip]], P};
+    int u[3], nu = 0, map[3];
+    for (int i = 0; i < 3; ++i) {
+      int m = -1;
+      for (int j = 0; j < nu; ++j)
+        if (u[j] == at[i])
+          m = j;
+      if (m < 0) {
+        m = nu;
+        u[nu++] = at[i];
+      }
+      map[i] = m;
+    }
+    double M[3][3][3][3] = {};
     for (int i = 0; i < 3; ++i)
       for (int j = 0; j < 3; ++j)
         for (int d = 0; d < 3; ++d)
           for (int f = 0; f < 3; ++f)
-            H[(3 * at[i] + d) + size_t(n3) * (3 * at[j] + f)] += blk[i][j][d][f];
+            M[map[i]][map[j]][d][f] += blk[i][j][d][f];
+    Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, nu * nu * 9), [&](const int e) {
+      const int f = e % 3, d = (e / 3) % 3, j = (e / 9) % nu, i = e / (9 * nu);
+      H[(3 * u[i] + d) + size_t(n3) * (3 * u[j] + f)] += M[i][j][d][f];
+    });
   }
 
   KINT_FN void point(int ip, int gp, double *acc) const {
@@ -269,7 +314,7 @@ template <int LA, int LB, bool PURE> struct CosxHessSecondKernel {
     const int g = gp - k.g0;
     const size_t ld = size_t(k.np);
     const double w = k.pts[4 * size_t(gp) + 3] * (sa == sb ? 0.5 : 1.0);
-    double Wc[NAB];
+    Real Wc[NAB];
     {
       double ws[NFA * NFB], tb[NFA * NCB];
       for (int i = 0; i < NFA; ++i) {
@@ -284,42 +329,41 @@ template <int LA, int LB, bool PURE> struct CosxHessSecondKernel {
       for (int cb = 0; cb < NCB; ++cb)
         from_shell_functions<LA>(
             PURE, [&](int i) { return tb[i * NCB + cb]; },
-            [&](int ca, double v) { Wc[ca * NCB + cb] = v; });
+            [&](int ca, double v) { Wc[ca * NCB + cb] = Real(v); });
     }
     const double C[3] = {k.pts[4 * size_t(gp)], k.pts[4 * size_t(gp) + 1],
                          k.pts[4 * size_t(gp) + 2]};
+    Real sum[21] = {};
     for (int q = k.cd.prim_off[ip]; q < k.cd.prim_off[ip + 1]; ++q) {
-      const double *pr = k.cd.prim + 11 * size_t(q);
-      const double p = pr[0], b2 = 2.0 * k.ab[2 * size_t(q) + 1];
-      double pref = pr[1];
-      const double alpha = cosx_attenuated(p, k.omega2, pref);
-      double R[nherm(L + 2)];
-      hermite_coulomb<L + 2, double>(k.boys, alpha, pr[2] - C[0], pr[3] - C[1], pr[4] - C[2], R);
-      HermiteE1D<LA, LB + 2, double> E[3];
-      for (int d = 0; d < 3; ++d)
-        E[d].compute(0.5 / p, pr[5 + d], pr[8 + d]);
+      CosxPrim<L + 2, LA, LB + 2, Real> pq;
+      if constexpr (std::is_same_v<Real, float>)
+        pq.compute(k.cd.prim + 11 * size_t(q), k.ab[2 * size_t(q) + 1], C, k.omega2, k.boys_f32);
+      else
+        pq.compute(k.cd.prim + 11 * size_t(q), k.ab[2 * size_t(q) + 1], C, k.omega2, k.boys);
+      const Real *R = pq.R;
       for (int ia = 0; ia < NCA; ++ia) {
         const auto ci = cart_powers(LA, ia);
         for (int ib = 0; ib < NCB; ++ib) {
-          const double wab = pref * Wc[ia * NCB + ib];
-          if (wab == 0.0)
+          const Real wab = pq.pref * Wc[ia * NCB + ib];
+          if (wab == Real(0))
             continue;
           const auto cj = cart_powers(LB, ib);
           const int I[3] = {ci.x, ci.y, ci.z}, J[3] = {cj.x, cj.y, cj.z};
-          double e[3][3][NT]; // [order][axis]
+          Real e[3][3][NT]; // [order][axis]
           int n[3];
           for (int d = 0; d < 3; ++d) {
-            cosx_axis_vectors<LA, LB + 2>(E[d], I[d], J[d], b2, e[0][d], e[1][d], e[2][d]);
+            cosx_axis_vectors<LA, LB + 2, Real>(pq.E[d], I[d], J[d], pq.b2, e[0][d], e[1][d],
+                                                e[2][d]);
             n[d] = I[d] + J[d] + 1;
           }
-          // B B: the orders of each axis, d and f
           constexpr int sym3[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
+          // B B: the orders of each axis, d and f
           for (int d = 0; d < 3; ++d)
             for (int f = d; f < 3; ++f) {
               int o[3] = {0, 0, 0};
               ++o[d];
               ++o[f];
-              acc[sym3[d][f]] +=
+              sum[sym3[d][f]] +=
                   wab * cosx_hsum(e[o[0]][0], n[0] + o[0], e[o[1]][1], n[1] + o[1], e[o[2]][2],
                                   n[2] + o[2], R, 0, 0, 0);
             }
@@ -328,36 +372,51 @@ template <int LA, int LB, bool PURE> struct CosxHessSecondKernel {
             int o[3] = {0, 0, 0};
             ++o[d];
             for (int f = 0; f < 3; ++f)
-              acc[6 + 3 * d + f] -=
+              sum[6 + 3 * d + f] -=
                   wab * cosx_hsum(e[o[0]][0], n[0] + o[0], e[o[1]][1], n[1] + o[1], e[o[2]][2],
                                   n[2] + o[2], R, f == 0, f == 1, f == 2);
           }
           // C C
           for (int d = 0; d < 3; ++d)
             for (int f = d; f < 3; ++f)
-              acc[15 + sym3[d][f]] +=
+              sum[15 + sym3[d][f]] +=
                   wab * cosx_hsum(e[0][0], n[0], e[0][1], n[1], e[0][2], n[2], R,
                                   (d == 0) + (f == 0), (d == 1) + (f == 1), (d == 2) + (f == 2));
         }
       }
     }
+    for (int i = 0; i < 21; ++i)
+      acc[i] += double(sum[i]);
   }
 };
 
 template <int LA, int LB, bool PURE> void launch_cosx_hess_deriv(const CosxHessIntArgs &a) {
-  using K = CosxHessDerivKernel<LA, LB, PURE>;
-  if (a.nb > 0 && a.cd.npairs > 0)
+  if (a.nb <= 0 || a.cd.npairs <= 0)
+    return;
+  auto run = [&](auto real) {
+    using K = CosxHessDerivKernel<LA, LB, PURE, decltype(real)>;
     Kokkos::parallel_for("kint::cosx::hess_deriv",
                          Kokkos::TeamPolicy<ExecSpace>(a.nb * a.natom, a.team), K{a});
+  };
+  if (a.f32)
+    run(0.0f);
+  else
+    run(0.0);
 }
 
 template <int LA, int LB, bool PURE> void launch_cosx_hess_second(const CosxHessIntArgs &a) {
-  using K = CosxHessSecondKernel<LA, LB, PURE>;
-  if (a.nb > 0 && a.cd.npairs > 0)
-    Kokkos::parallel_for("kint::cosx::hess_second",
-                         Kokkos::TeamPolicy<ExecSpace>(a.nb * a.nseg, a.team)
-                             .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes(a.team))),
-                         K{a});
+  if (a.nb <= 0 || a.cd.npairs <= 0)
+    return;
+  auto run = [&](auto real) {
+    using K = CosxHessSecondKernel<LA, LB, PURE, decltype(real)>;
+    Kokkos::parallel_for(
+        "kint::cosx::hess_second",
+        Kokkos::TeamPolicy<ExecSpace>(a.nb * a.nseg, K::NW, K::LANES), K{a});
+  };
+  if (a.f32)
+    run(0.0f);
+  else
+    run(0.0);
 }
 
 } // namespace kint::detail

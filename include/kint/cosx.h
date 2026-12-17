@@ -78,14 +78,15 @@ public:
   // without it). shell_atom: the atom of each shell, as the grid's atoms.
   // A shell pair is skipped on a batch when its charge bound times the
   // largest magnitude of the vectors it meets on each of its shells is
-  // below threshold. Device backends only.
+  // below threshold. fp32: the integrals and their derivatives in fp32
+  // (their contractions in fp64). Device backends only.
   struct HessianTerms {
     Matrix H, F;
     Kokkos::View<double *, MemSpace> e;
   };
   HessianTerms hessian_terms(const Matrix &Co, const Matrix &B, const Matrix &QxCo,
                              const std::vector<int> &shell_atom, double threshold = 1e-11,
-                             double omega = 0.0) const;
+                             double omega = 0.0, bool fp32 = false) const;
 
   int nshell_pairs() const;
   int chunk_points() const;

@@ -409,7 +409,8 @@ Matrix COSXPlan::gradient(const std::vector<Matrix> &Ds, double threshold, doubl
 
 namespace kint {
 COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &, const Matrix &, const Matrix &,
-                                               const std::vector<int> &, double, double) const {
+                                               const std::vector<int> &, double, double,
+                                               bool) const {
   throw std::runtime_error("kint::COSXPlan::hessian_terms: device backends only");
 }
 } // namespace kint

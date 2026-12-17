@@ -208,6 +208,8 @@ struct CosxHessIntArgs {
   const int *bo, *batch_atom;
   const int *first_bf, *shell_atom;
   const double *boys;
+  const float *boys_f32;
+  bool f32; // the integrals in fp32
   const float *maxF; // [chunk batch][nshell]
   int nshell, b0, nb, g0, np, nbf, natom, team;
   double thr, omega2;
@@ -215,7 +217,7 @@ struct CosxHessIntArgs {
   // derivative products: this class's pairs with a shell on each atom (CSR)
   const int *atom_off, *atom_pairs;
   double *TV, *TU; // [3 natom][nbf][np]
-  // second derivatives: a [3 natom]^2 row per (chunk batch, segment)
+  // second derivatives: a [3 natom]^2 row per (chunk batch, segment, warp)
   int nseg;
   double *rows;
 };
