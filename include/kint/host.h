@@ -103,6 +103,10 @@ public:
   void cosx_hessian_terms(const double *Co, int no, const double *B, const double *QxCo,
                           double threshold, double omega, bool fp32, double *H, double *F,
                           double *e) const;
+  // d S_num / dX Y on the current level's grid
+  // (kint::COSXPlan::overlap_derivatives): Y nbf x nc, dSY nbf x nc 3 natom.
+  // Device backends only.
+  void cosx_overlap_derivatives(const double *Y, int nc, double *dSY) const;
   // The current level's COSX grid: x, y, z, w per point (4 x npoints,
   // column-major) and each point's atom.
   void cosx_grid(double *xyzw, int *atom) const;

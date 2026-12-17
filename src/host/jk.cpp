@@ -209,6 +209,16 @@ void JK::cosx_hessian_terms(const double *Co, int no, const double *B, const dou
       t.e);
 }
 
+void JK::cosx_overlap_derivatives(const double *Y, int nc, double *dSY) const {
+  auto &c = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level);
+  const int n = m_impl->ao.nbf(), n3 = 3 * int(m_impl->atoms.size());
+  kint::Matrix Yd(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::sx_Y"), n, nc);
+  if (n > 0 && nc > 0)
+    Kokkos::deep_copy(Yd, ConstHostMatrix(Y, n, nc));
+  const auto F = c.plan->overlap_derivatives(Yd, m_impl->shell_atom);
+  Kokkos::deep_copy(HostMatrix(dSY, n, size_t(nc) * n3), F);
+}
+
 void JK::cosx_grid(double *xyzw, int *atom) const {
   const auto &g = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level).grid;
   const auto &d = g.device();

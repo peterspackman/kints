@@ -659,3 +659,172 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
 }
 
 } // namespace kint
+
+namespace kint {
+
+Matrix COSXPlan::overlap_derivatives(const Matrix &Y, const std::vector<int> &shell_atom_h) const {
+  using linalg::Op;
+  const auto &im = *m_impl;
+  const int nbf = im.ao.nbf(), nsh = im.ao.nshells();
+  const auto &gd = im.grid.device();
+  const int natom = int(gd.atoms.extent(0)), n3 = 3 * natom;
+  const int nc = int(Y.extent(1));
+  if (int(shell_atom_h.size()) != nsh)
+    throw std::invalid_argument("kint::COSXPlan::overlap_derivatives: one atom per shell");
+  if (int(Y.extent(0)) != nbf)
+    throw std::invalid_argument("kint::COSXPlan::overlap_derivatives: Y has nbf rows");
+  const bool pure = im.ao.pure();
+  const auto bs = im.ao.device();
+  std::vector<int> abf_off(natom + 1, 0), abf, bf_atom(nbf);
+  {
+    std::vector<std::vector<int>> per(natom);
+    for (int s = 0; s < nsh; ++s)
+      for (int f = 0; f < nbf_shell(im.ao.shells()[s].l, pure); ++f) {
+        per[shell_atom_h[s]].push_back(im.ao.first_bf()[s] + f);
+        bf_atom[im.ao.first_bf()[s] + f] = shell_atom_h[s];
+      }
+    for (int A = 0; A < natom; ++A) {
+      abf.insert(abf.end(), per[A].begin(), per[A].end());
+      abf_off[A + 1] = int(abf.size());
+    }
+  }
+  const IV d_abf_off = upload(abf_off, "kint::cosx::sx_abf_off"),
+           d_abf = upload(abf, "kint::cosx::sx_abf"),
+           d_bf_atom = upload(bf_atom, "kint::cosx::sx_bf_atom");
+  using Policy = Range<>;
+  using MD2L =
+      Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>;
+  using Team = Kokkos::TeamPolicy<ExecSpace>;
+  Kokkos::View<double *, MemSpace> becke_tab;
+  if (natom > 1) {
+    becke_tab = DV("kint::cosx::sx_becke_pairs", 5 * size_t(natom) * natom);
+    Kokkos::parallel_for("kint::cosx::sx_becke_pairs", Policy(0, natom * natom),
+                         detail::BeckePairTable<double>{gd.atoms, becke_tab.data(), natom});
+  }
+  const size_t ncx = size_t(nc) * n3;
+  Matrix F("kint::cosx::sx_F", nbf, ncx);
+  if (nc == 0 || nbf == 0)
+    return F;
+
+  // chunks of whole batches
+  const int nbatch = im.grid.nbatches(), maxb = im.grid.max_batch_size();
+  const size_t nn = size_t(nbf);
+  const size_t per_point = sizeof(double) * (10 * nn + 2 * size_t(nc) + ncx + n3);
+  const size_t budget =
+      std::clamp<size_t>(linalg::free_bytes() / 4, size_t(1) << 29, size_t(4) << 30);
+  const int target = int(std::clamp<size_t>(budget / per_point, size_t(maxb),
+                                            size_t(im.grid.npoints())));
+  const auto *bo = im.batch_offset_host.data();
+  std::vector<int> batch_atom_h(nbatch);
+  {
+    auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gd.batch_atom);
+    for (int b = 0; b < nbatch; ++b)
+      batch_atom_h[b] = h(b);
+  }
+  int npmax = 0;
+  std::vector<int> chunk{0};
+  for (int b = 0; b < nbatch;) {
+    int e = b + 1;
+    while (e < nbatch && bo[e + 1] - bo[b] <= target)
+      ++e;
+    npmax = std::max(npmax, bo[e] - bo[b]);
+    chunk.push_back(e);
+    b = e;
+  }
+  const size_t P1 = size_t(npmax);
+  auto dv = [](const char *name, size_t n) { return DV(name, std::max<size_t>(n, 1)); };
+  DV X = dv("sx_X", P1 * nn), Xd = dv("sx_Xd", 3 * P1 * nn), X2 = dv("sx_X2", 6 * P1 * nn),
+     phiY = dv("sx_phiY", P1 * nc), wphiY = dv("sx_wphiY", P1 * nc), R = dv("sx_R", P1 * ncx),
+     dW = dv("sx_dW", P1 * n3);
+  // per segment of one parent: (d_a phi)^T w phi Y, a = x, y, z
+  DV M = dv("sx_M", 3 * nn * nc);
+
+  for (size_t ci = 0; ci + 1 < chunk.size(); ++ci) {
+    const int b0 = chunk[ci], b1 = chunk[ci + 1], nb = b1 - b0;
+    const int g0 = bo[b0], np = bo[b1] - g0;
+    const size_t blk = size_t(np) * nbf, cnp = size_t(np) * nc;
+    std::vector<int> parent(np), seg_off{0}, seg_atom;
+    for (int b = b0; b < b1; ++b) {
+      for (int g = bo[b]; g < bo[b + 1]; ++g)
+        parent[g - g0] = batch_atom_h[b];
+      if (seg_atom.empty() || seg_atom.back() != batch_atom_h[b]) {
+        if (!seg_atom.empty())
+          seg_off.push_back(bo[b] - g0);
+        seg_atom.push_back(batch_atom_h[b]);
+      }
+    }
+    seg_off.push_back(np);
+    const IV d_parent = upload(parent, "kint::cosx::sx_parent");
+    const auto pts = gd.points;
+
+    Kokkos::parallel_for("kint::cosx::sx_collocation", MD2L({0, 0}, {np, nsh}),
+                         detail::CollocationHessKernel{bs, pure, pts, g0, np, blk, X.data(),
+                                                       Xd.data(), X2.data()});
+    linalg::gemm(Op::N, Op::N, np, nc, nbf, 1.0, X.data(), np, Y.data(), nbf, 0.0, phiY.data(),
+                 np);
+    {
+      const double *p = phiY.data();
+      double *wp = wphiY.data();
+      Kokkos::parallel_for(
+          "kint::cosx::sx_wphiY", Policy(0, cnp),
+          KOKKOS_LAMBDA(const size_t i) { wp[i] = pts(g0 + int(i % np), 3) * p[i]; });
+    }
+    // -sum_(mu on A) d_a phi_mu Y_mu per coordinate (A, a), the points moving
+    Kokkos::parallel_for("kint::cosx::sx_yk", Policy(0, size_t(np) * ncx),
+                         detail::AtomDerivCoefKernel{Xd.data(), Y.data(), R.data(),
+                                                     d_abf_off.data(), d_abf.data(), np, nbf, nc,
+                                                     n3, blk});
+    Kokkos::parallel_for("kint::cosx::sx_project", Policy(0, cnp),
+                         detail::ProjectKernel{R.data(), d_parent.data(), np, nc, natom});
+    Kokkos::deep_copy(Kokkos::subview(dW, std::make_pair(size_t(0), size_t(np) * n3)), 0.0);
+    if (natom > 1) {
+      detail::BeckeGradKernel<double> bk{gd.atoms, gd.points, gd.batch_offset, gd.batch_atom,
+                                         {},       {},        becke_tab.data(), natom, b0};
+      Kokkos::parallel_for(
+          "kint::cosx::sx_becke",
+          Team(nb, 128).set_scratch_size(
+              0, Kokkos::PerTeam(detail::BeckeDerivKernel::scratch_bytes(natom))),
+          detail::BeckeDerivKernel{bk, dW.data(), g0, np});
+    }
+    // R_X = w Yk_X + dW_X phi Y, then F += phi^T R
+    {
+      double *r = R.data();
+      const double *p = phiY.data(), *dw = dW.data();
+      Kokkos::parallel_for(
+          "kint::cosx::sx_R", Policy(0, size_t(np) * ncx), KOKKOS_LAMBDA(const size_t i) {
+            const int g = int(i % np);
+            const size_t rc = i / np;
+            const int j = int(rc % nc), Xc = int(rc / nc);
+            r[i] = pts(g0 + g, 3) * r[i] + dw[g + size_t(np) * Xc] * p[g + size_t(np) * j];
+          });
+    }
+    linalg::gemm(Op::T, Op::N, nbf, int(ncx), np, 1.0, X.data(), np, R.data(), np, 1.0, F.data(),
+                 nbf);
+    // the rows of each function's atom: -(d_a phi)^T w phi Y, its sum over
+    // the parent's points taken off the parent
+    for (size_t s = 0; s + 1 < seg_off.size(); ++s) {
+      const int q0 = seg_off[s], nq = seg_off[s + 1] - q0, P = seg_atom[s];
+      linalg::gemm_strided_batched(Op::T, Op::N, nbf, nc, nq, 1.0, Xd.data() + q0, np,
+                                   (long long)blk, wphiY.data() + q0, np, 0, 0.0, M.data(), nbf,
+                                   (long long)(nn * nc), 3);
+      const double *m = M.data();
+      double *f = F.data();
+      const int *ba = d_bf_atom.data();
+      Kokkos::parallel_for(
+          "kint::cosx::sx_rows", Policy(0, 3 * nn * nc), KOKKOS_LAMBDA(const size_t i) {
+            const int mu = int(i % nbf);
+            const size_t r = i / nbf;
+            const int j = int(r % nc), a = int(r / nc);
+            const int A = ba[mu];
+            if (A == P)
+              return;
+            const double v = m[i];
+            f[mu + nn * ((3 * size_t(A) + a) * nc + j)] -= v;
+            f[mu + nn * ((3 * size_t(P) + a) * nc + j)] += v;
+          });
+    }
+  }
+  return F;
+}
+
+} // namespace kint

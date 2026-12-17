@@ -88,6 +88,13 @@ public:
                              const std::vector<int> &shell_atom, double threshold = 1e-11,
                              double omega = 0.0, bool fp32 = false) const;
 
+  // d S_num / dX Y for each nuclear coordinate X = 3 A + d (nbf x nc
+  // column blocks, X-major), S_num = sum_g w_g phi(r_g) phi(r_g)^T the
+  // grid's overlap: the basis functions moving with their atoms, the points
+  // with theirs and the partition weights differentiated. Device backends
+  // only.
+  Matrix overlap_derivatives(const Matrix &Y, const std::vector<int> &shell_atom) const;
+
   int nshell_pairs() const;
   int chunk_points() const;
   struct Timings {
