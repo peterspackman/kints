@@ -82,6 +82,11 @@ public:
   // error is within cosx_tolerance, so n of them add to at most n times
   // that). omega > 0: the long-range operator erf(omega r12) / r12.
   void K_cosx(const double *D, double *K, bool incremental = false, double omega = 0.0) const;
+  // K_cosx of each density (full builds) with fp32 or fp64 integrals,
+  // whatever the options' precision: a CPHF response's, whose tolerance
+  // fp32 integrals meet while its SCF needs fp64.
+  void K_cosx_response(const std::vector<const double *> &D, const std::vector<double *> &K,
+                       bool fp32, double omega = 0.0) const;
   // Gradient of sum_s tr(D_s K[D_s]) by COSX on the current grid level, for
   // symmetric densities D_s, per atom: grad[3 * A + d] (3 x natom,
   // column-major). The grid moves with the atoms and the overlap fit is

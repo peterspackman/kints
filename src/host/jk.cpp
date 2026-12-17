@@ -29,19 +29,22 @@ struct JK::Impl {
   // device staging, allocated once
   mutable kint::Matrix in, out, C;
 
-  Cosx &cosx_plan(int l) {
-    auto it = cosx.find(l);
+  // plans per grid level, and per precision when one is asked for other
+  // than the options' (fp32: 0 or 1; -1 the options')
+  Cosx &cosx_plan(int l, int fp32 = -1) {
+    const bool f = fp32 < 0 ? opts.cosx_fp32 : fp32 == 1;
+    const int key = l + (f ? 16 : 0);
+    auto it = cosx.find(key);
     if (it != cosx.end())
       return it->second;
     Cosx c{kint::MolecularGrid::cosx(atoms, l), nullptr};
     kint::COSXOptions o;
     o.tolerance = opts.cosx_tolerance;
     o.overlap_fit = opts.cosx_overlap_fit;
-    o.precision =
-        opts.cosx_fp32 ? kint::COSXOptions::Precision::FP32 : kint::COSXOptions::Precision::FP64;
+    o.precision = f ? kint::COSXOptions::Precision::FP32 : kint::COSXOptions::Precision::FP64;
     o.workspace_limit = opts.workspace_limit;
     c.plan = std::make_unique<kint::COSXPlan>(ao, c.grid, o);
-    return cosx.emplace(l, std::move(c)).first->second;
+    return cosx.emplace(key, std::move(c)).first->second;
   }
   void upload(const double *x, kint::Matrix &d, int ncol) const {
     const int n = ao.nbf();
@@ -143,6 +146,17 @@ void JK::K_cosx(const double *D, double *Kout, bool incremental, double omega) c
   m_impl->ensure_out();
   c.plan->K(m_impl->in, m_impl->out, incremental, omega);
   m_impl->download(m_impl->out, Kout);
+}
+
+void JK::K_cosx_response(const std::vector<const double *> &D, const std::vector<double *> &K,
+                         bool fp32, double omega) const {
+  auto &c = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level, fp32 ? 1 : 0);
+  m_impl->ensure_out();
+  for (size_t k = 0; k < D.size(); ++k) {
+    m_impl->upload(D[k], m_impl->in, m_impl->ao.nbf());
+    c.plan->K(m_impl->in, m_impl->out, false, omega);
+    m_impl->download(m_impl->out, K[k]);
+  }
 }
 
 void JK::cosx_gradient(const std::vector<const double *> &D, double threshold, double *grad,
