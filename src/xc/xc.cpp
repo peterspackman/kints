@@ -78,7 +78,8 @@ struct XCPlan::Impl {
     size_t b = Workspace::bytes_for<double>(pf * nq) +                  // X
                2 * Workspace::bytes_for<double>(pf * nqf * ns) +        // F, W
                2 * Workspace::bytes_for<double>(size_t(nf) * nf * ns) + // D_loc, V_loc
-               Workspace::bytes_for<double>(size_t(np) * (3 * ns + 3 + 1 + ns + 3 + 3 * ns));
+               Workspace::bytes_for<double>(size_t(np) * (3 * ns + 3 + 1 + ns + 3 + 3 * ns)) +
+               Workspace::bytes_for<double>(size_t(np) * 5 * ns); // potential coefficients
     if (opts.precision != XCOptions::Precision::FP64)
       b += Workspace::bytes_for<float>(pf * nqf * (1 + ns)) +
            Workspace::bytes_for<float>(size_t(nf) * nf * ns);
@@ -664,13 +665,19 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
       // V_s = [X; dX]^T W_s over W's ldf rows (X's first ldf rows)
       auto potential = [&](auto *w) {
         using TW = std::remove_pointer_t<decltype(w)>;
+        auto coef = im.ws.take<double>(size_t(np) * 5 * ns); // TW's in its first part
+        TW *cf = reinterpret_cast<TW *>(coef.data());
         typed([&](auto t) {
           using T = decltype(t);
           auto run = [&](auto k) {
-            Kokkos::parallel_for("kint::xc::potential", policy2,
-                                 detail::xc::Potential<decltype(k)::value, TW, T>{
-                                     as(t, X), cp, vrho.data(), vsigma.data(), grad.data(),
-                                     vtau.data(), ldx, np, nf, ns, ldf, w});
+            constexpr int K = decltype(k)::value;
+            Kokkos::parallel_for(
+                "kint::xc::potential_coefficients", Range<>(0, np),
+                detail::xc::PotentialCoefficients<K, TW>{cp, vrho.data(), vsigma.data(),
+                                                         grad.data(), vtau.data(), np, ns, cf});
+            Kokkos::parallel_for(
+                "kint::xc::potential", policy2,
+                detail::xc::Potential<K, TW, T>{as(t, X), cf, ldx, np, nf, ns, ldf, w});
           };
           if (mgga)
             run(std::integral_constant<int, 2>{});
@@ -813,7 +820,8 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
            2 * Workspace::bytes_for<double>(pf * ns) +          // W, B
            Workspace::bytes_for<double>(pf * 3) +               // C
            Workspace::bytes_for<double>(size_t(nf) * nf * ns) + // D_loc
-           Workspace::bytes_for<double>(size_t(np) * (3 * ns + 3 + 1 + ns + 3 + 3 * ns)) + 4096;
+           Workspace::bytes_for<double>(size_t(np) * (3 * ns + 3 + 1 + ns + 3 + 3 * ns)) +
+           Workspace::bytes_for<double>(size_t(np) * 4 * ns) + 4096; // potential coefficients
   };
   auto block_points = [&](const Impl::Chunk &c) {
     int np = c.np;
@@ -938,10 +946,14 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
       }
       if (gga) {
         // W's value block only: B = W D_s (a meta-GGA's tau term enters through vt)
-        Kokkos::parallel_for("kint::xc::potential", policy2,
-                             detail::xc::Potential<1, double>{X.data(), cp, vrho.data(),
-                                                              vsigma.data(), grad.data(), nullptr,
-                                                              ldx, np, nf, ns, np, W.data()});
+        auto coef = im.gws.take<double>(size_t(np) * 4 * ns);
+        Kokkos::parallel_for(
+            "kint::xc::potential_coefficients", Range<>(0, np),
+            detail::xc::PotentialCoefficients<1, double>{
+                cp, vrho.data(), vsigma.data(), grad.data(), nullptr, np, ns, coef.data()});
+        Kokkos::parallel_for(
+            "kint::xc::potential", policy2,
+            detail::xc::Potential<1, double>{X.data(), coef.data(), ldx, np, nf, ns, np, W.data()});
         for (int s = 0; s < ns; ++s)
           linalg::gemm(linalg::Op::N, linalg::Op::N, np, nf, nf, 1.0, W.data() + pf * s, np,
                        Dl.data() + size_t(nf) * nf * s, nf, 0.0, B.data() + pf * s, np, prec);

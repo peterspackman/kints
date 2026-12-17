@@ -288,43 +288,68 @@ template <typename Dk> struct DensityTeams {
 // 2 vsigma grad rho), so V_s = X^T W_s + (X^T W_s)^T. For a meta-GGA, W_s is
 // stacked like X with W_s[d np + g + ldw f] = w_g vtau_s / 4 d_d X_f (d = 1,
 // 2, 3), so that V_s = [X; dX]^T W_s + transpose carries
-// w vtau_s / 2 dX_m . dX_n. X stacked as in Collocation. T: W's type, TX:
-// X's.
-template <int K, typename T, typename TX = double> struct Potential {
-  const TX *X;
+// w vtau_s / 2 dX_m . dX_n. PotentialCoefficients forms each point's
+// factors once, coef[(NC s + j) np + g] = (w vrho_s / 2, w v_s, w vtau_s / 4)
+// as the family has them, and Potential W from them and X (stacked as in
+// Collocation). T: W's type and arithmetic, TX: X's.
+template <int K> struct PotentialShape {
+  static constexpr int NC = K == 0 ? 1 : K == 1 ? 4 : 5;
+};
+
+template <int K, typename T> struct PotentialCoefficients {
+  static constexpr int NC = PotentialShape<K>::NC;
   const double *pts, *vrho, *vsigma, *grad, *vtau;
+  int np, ns;
+  T *coef;
+
+  KINT_FN void operator()(const int g) const {
+    const double w = pts[4 * g + 3];
+    for (int s = 0; s < ns; ++s) {
+      T *c = coef + size_t(NC) * s * np + g;
+      c[0] = T(0.5 * w * vrho[size_t(ns) * g + s]);
+      if constexpr (K >= 1)
+        for (int d = 0; d < 3; ++d) {
+          double v;
+          if (ns == 1) {
+            v = 2.0 * vsigma[g] * grad[size_t(d) * np + g];
+          } else {
+            const double vss = vsigma[3 * size_t(g) + 2 * s], vab = vsigma[3 * size_t(g) + 1];
+            v = 2.0 * vss * grad[size_t(3 * s + d) * np + g] +
+                vab * grad[size_t(3 * (1 - s) + d) * np + g];
+          }
+          c[size_t(1 + d) * np] = T(w * v);
+        }
+      if constexpr (K == 2)
+        c[size_t(4) * np] = T(0.25 * w * vtau[size_t(ns) * g + s]);
+    }
+  }
+};
+
+template <int K, typename T, typename TX = double> struct Potential {
+  static constexpr int NC = PotentialShape<K>::NC;
+  const TX *X;
+  const T *coef;
   int ldx, np, nf, ns, ldw;
   T *W;
 
   KINT_FN void operator()(const int g, const int f) const {
-    const double w = pts[4 * g + 3];
     const TX *xp = X + g + size_t(ldx) * f;
-    const double x = xp[0];
-    double dx[3] = {0, 0, 0};
+    const T x = T(xp[0]);
+    T dx[3] = {0, 0, 0};
     if constexpr (K >= 1)
       for (int d = 0; d < 3; ++d)
-        dx[d] = xp[(1 + d) * np];
+        dx[d] = T(xp[(1 + d) * np]);
     for (int s = 0; s < ns; ++s) {
-      double v = 0.5 * vrho[size_t(ns) * g + s] * x;
-      if constexpr (K >= 1) {
-        double c[3];
-        if (ns == 1) {
-          for (int d = 0; d < 3; ++d)
-            c[d] = 2.0 * vsigma[g] * grad[size_t(d) * np + g];
-        } else {
-          const double vss = vsigma[3 * size_t(g) + 2 * s], vab = vsigma[3 * size_t(g) + 1];
-          for (int d = 0; d < 3; ++d)
-            c[d] = 2.0 * vss * grad[size_t(3 * s + d) * np + g] +
-                   vab * grad[size_t(3 * (1 - s) + d) * np + g];
-        }
-        v += c[0] * dx[0] + c[1] * dx[1] + c[2] * dx[2];
-      }
+      const T *c = coef + size_t(NC) * s * np + g;
+      T v = c[0] * x;
+      if constexpr (K >= 1)
+        v += c[np] * dx[0] + c[2 * size_t(np)] * dx[1] + c[3 * size_t(np)] * dx[2];
       T *ws = W + size_t(ldw) * nf * s + g + size_t(ldw) * f;
-      ws[0] = T(w * v);
+      ws[0] = v;
       if constexpr (K == 2) {
-        const double vt = 0.25 * w * vtau[size_t(ns) * g + s];
+        const T vt = c[4 * size_t(np)];
         for (int d = 0; d < 3; ++d)
-          ws[(1 + d) * np] = T(vt * dx[d]);
+          ws[(1 + d) * np] = vt * dx[d];
       }
     }
   }
