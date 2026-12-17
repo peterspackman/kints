@@ -1,5 +1,4 @@
 #pragma once
-#include <algorithm>
 // The COSX exchange Hessian's grid kernels other than the integrals
 // (cosx_hess_dev_impl.h): collocation to second derivatives, per-point
 // products, the projection that moves the points with their atoms, and
@@ -134,30 +133,79 @@ struct AtomDerivCoefKernel {
 };
 
 // out[c][mu] (+)= sum_j G[j][mu] vec[c][j] at each point: G a W-row matrix
-// per point and column j, vec no-row per point and column c.
-struct PointProductKernel {
-  const double *G, *vec;
+// per point and column j, vec no-row per point and column c. A thread per
+// point and tile of MT functions by CT columns, the tile in registers; the
+// arithmetic in G's precision.
+template <typename TG, int CT> struct PointProductKernel {
+  static constexpr int MT = 4;
+  const TG *G;
+  const double *vec;
   double *out;
   int np, W, no, nc;
   bool accumulate;
-  static constexpr int JT = 8;
+  static size_t size(int np, int W, int nc) {
+    return size_t(np) * ((W + MT - 1) / MT) * ((nc + CT - 1) / CT);
+  }
   KINT_FN void operator()(const size_t i) const {
-    const int g = int(i % np), mu = int(i / np);
+    const int nmt = (W + MT - 1) / MT;
+    const int g = int(i % np);
+    const size_t r = i / np;
+    const int mu0 = int(r % nmt) * MT, c0 = int(r / nmt) * CT;
     const size_t gs = size_t(np) * W, vs = size_t(np) * no;
-    for (int j0 = 0; j0 < no; j0 += JT) {
-      double gj[JT];
-      const int nj = Kokkos::min(int(JT), no - j0);
-      for (int jj = 0; jj < JT; ++jj)
-        gj[jj] = jj < nj ? G[(j0 + jj) * gs + g + size_t(np) * mu] : 0.0;
-      for (int c = 0; c < nc; ++c) {
-        const double *v = vec + c * vs + g + size_t(np) * j0;
-        double s = 0;
-        for (int jj = 0; jj < nj; ++jj)
-          s += gj[jj] * v[size_t(np) * jj];
-        double &o = out[c * gs + g + size_t(np) * mu];
-        o = (j0 == 0 && !accumulate) ? s : o + s;
-      }
+    TG acc[MT][CT] = {};
+    for (int j = 0; j < no; ++j) {
+      TG gv[MT], vv[CT];
+#pragma unroll
+      for (int m = 0; m < MT; ++m)
+        gv[m] = mu0 + m < W ? G[j * gs + g + size_t(np) * (mu0 + m)] : TG(0);
+#pragma unroll
+      for (int c = 0; c < CT; ++c)
+        vv[c] = c0 + c < nc ? TG(vec[(c0 + c) * vs + g + size_t(np) * j]) : TG(0);
+#pragma unroll
+      for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int c = 0; c < CT; ++c)
+          acc[m][c] += gv[m] * vv[c];
     }
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+      for (int c = 0; c < CT; ++c)
+        if (mu0 + m < W && c0 + c < nc) {
+          double &o = out[(c0 + c) * gs + g + size_t(np) * (mu0 + m)];
+          o = accumulate ? o + double(acc[m][c]) : double(acc[m][c]);
+        }
+  }
+};
+
+// out[g + np (j + no x)] = sum_mu A[g + np (mu + nbf x)] C_o[mu][j] in fp32,
+// C_o transposed as CoT[j + ldt mu]: a thread per point, x and JT columns.
+template <typename TA> struct CoProductKernel {
+  static constexpr int JT = 16;
+  const TA *A;
+  const float *CoT;
+  double *out;
+  int np, nbf, no, ldt, nx;
+  static size_t size(int np, int no, int nx) { return size_t(np) * nx * ((no + JT - 1) / JT); }
+  KINT_FN void operator()(const size_t i) const {
+    const int g = int(i % np);
+    const size_t r = i / np;
+    const int x = int(r % nx), j0 = int(r / nx) * JT;
+    const TA *a = A + g + size_t(np) * nbf * x;
+    const float *c = CoT + j0;
+    float acc[JT] = {};
+    for (int mu = 0; mu < nbf; ++mu) {
+      const float av = float(a[size_t(np) * mu]);
+      const float *cm = c + size_t(ldt) * mu;
+#pragma unroll
+      for (int jj = 0; jj < JT; ++jj)
+        acc[jj] += av * cm[jj];
+    }
+    double *o = out + g + size_t(np) * (j0 + size_t(no) * x);
+#pragma unroll
+    for (int jj = 0; jj < JT; ++jj)
+      if (j0 + jj < no)
+        o[size_t(np) * jj] = double(acc[jj]);
   }
 };
 
@@ -319,103 +367,10 @@ struct SegmentSumKernel {
   }
 };
 
-// The partition weights' first derivatives at each point of a chunk batch,
-// the point moving with its atom: dW[c][g] (BeckeGradKernel with the energy
-// density the weight, per point instead of summed). A team per batch.
-struct BeckeDerivKernel {
-  BeckeGradKernel<double> bk;
-  double *dW;
-  int g0, np;
-  using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
-  static size_t scratch_bytes(int natom) { return BeckeGradKernel<double>::scratch_bytes(natom); }
-  // threads per team: the atoms, in warps, at most 128
-  static int team_size(int natom) { return std::clamp((natom + 31) / 32 * 32, 32, 128); }
-  KINT_FN void operator()(const Team &team) const {
-    const int natom = bk.natom;
-    const int b = bk.b0 + team.league_rank();
-    const int tid = team.team_rank(), nt = team.team_size();
-    const int A = bk.batch_atom(b);
-    typename BeckeGradKernel<double>::Scratch sm(team.team_scratch(0), 6 * size_t(natom) + 2);
-    double *dist = sm.data(), *u = dist + 2 * natom, *Z = u + 3 * natom, *Zs = Z + natom;
-    for (int gp = bk.bo(b); gp < bk.bo(b + 1); ++gp) {
-      const int g = gp - g0;
-      const double ev = bk.pts(gp, 3);
-      team.team_barrier();
-      for (int C = tid; C < natom; C += nt) {
-        double d[3];
-        for (int k = 0; k < 3; ++k)
-          d[k] = bk.pts(gp, k) - bk.atoms(C, k);
-        const double dc = Kokkos::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        dist[C] = dc;
-        dist[natom + C] = 0.0;
-        for (int k = 0; k < 3; ++k)
-          u[3 * C + k] = dc > 0 ? d[k] / dc : 0.0;
-      }
-      team.team_barrier();
-      for (int C = tid; C < natom; C += nt) {
-        double p = 1;
-        for (int D = 0; D < natom; ++D)
-          if (D != C) {
-            double s, ds;
-            bk.cell(dist, C, D, s, ds);
-            p *= s;
-          }
-        Z[C] = p;
-      }
-      team.team_barrier();
-      if (tid == 0) {
-        double zo = 0;
-        for (int C = 0; C < natom; ++C)
-          if (C != A)
-            zo += Z[C];
-        Zs[0] = zo + Z[A];
-        Zs[1] = zo;
-      }
-      team.team_barrier();
-      const double zs = Zs[0], zo = Zs[1];
-      const bool live = Z[A] > 0 && zs > 0 && ev != 0.0;
-      // the cell atoms
-      for (int Y = tid; Y < natom; Y += nt) {
-        double t[3] = {};
-        if (live)
-          for (int X = 0; X < natom; ++X) {
-            const double c1 = bk.coef(dist, Z, zs, zo, A, ev, Y, X);
-            const double c2 = bk.coef(dist, Z, zs, zo, A, ev, X, Y);
-            if (c1 == 0.0 && c2 == 0.0)
-              continue;
-            const double *pt = bk.pair(Y, X);
-            const double ir = pt[0], m = bk.ddiff(dist, Y, X) * ir, cr = (c2 - c1) * ir;
-            for (int k = 0; k < 3; ++k)
-              t[k] += cr * (u[3 * Y + k] + m * pt[2 + k]);
-          }
-        for (int k = 0; k < 3; ++k)
-          dW[(3 * Y + k) * size_t(np) + g] = t[k];
-      }
-      // the point itself, moving with its atom
-      double tA[3] = {};
-      if (live)
-        for (int C = tid; C < natom; C += nt)
-          for (int D = 0; D < natom; ++D) {
-            const double c = bk.coef(dist, Z, zs, zo, A, ev, C, D);
-            if (c == 0.0)
-              continue;
-            const double cr = c * bk.pair(C, D)[0];
-            for (int k = 0; k < 3; ++k)
-              tA[k] += cr * (u[3 * C + k] - u[3 * D + k]);
-          }
-      for (int k = 0; k < 3; ++k)
-        team.team_reduce(Kokkos::Sum<double>(tA[k]));
-      team.team_barrier();
-      if (tid == 0)
-        for (int k = 0; k < 3; ++k)
-          dW[(3 * A + k) * size_t(np) + g] += tA[k];
-    }
-  }
-};
-
-// BeckeDerivKernel with a thread per point, for many points at once: points
-// x, y, z, w (stride 4) on atoms patom[g], dW[(3 Y + k) np + g]; scr: 6 natom
-// doubles per point.
+// The partition weights' derivatives dW[(3 Y + k) np + g] at points that
+// move with their atoms (BeckeGradKernel with the point's weight as the
+// energy density, per point instead of summed), a thread per point: points
+// x, y, z, w (stride 4) on atoms patom[g]; scr: 6 natom doubles per point.
 struct BeckeDerivPointKernel {
   BeckeGradKernel<double> bk;
   const double *pts;

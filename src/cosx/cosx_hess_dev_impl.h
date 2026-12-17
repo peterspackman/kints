@@ -7,6 +7,7 @@
 //   d/dC_d sum_t E_t R_t = -sum_t E_t R_(t + e_d),
 // the first shell's from translational invariance, d/dA = -d/dB - d/dC.
 #include "core/hermite_coulomb.h"
+#include "core/kernels_common.h"
 #include "cosx/cosx_data.h"
 #include <kint/core/hermite.h>
 #include <kint/core/indexing.h>
@@ -20,6 +21,7 @@ template <int LA, int LBX, typename T>
 KINT_FN void cosx_axis_vectors(const HermiteE1D<LA, LBX, T> &E, int i, int j, T b2, T *e0, T *e1,
                                T *e2) {
   constexpr int NT = LA + LBX + 1;
+#pragma unroll
   for (int t = 0; t < NT; ++t) {
     const T ej = E(i, j, t);
     const T ejp = j + 1 <= LBX ? E(i, j + 1, t) : T(0);
@@ -34,28 +36,55 @@ KINT_FN void cosx_axis_vectors(const HermiteE1D<LA, LBX, T> &E, int i, int j, T 
   }
 }
 
-// sum_tuv ex_t ey_u ez_v R(t + sx, u + sy, v + sz)
-template <typename T>
-KINT_FN T cosx_hsum(const T *ex, int nx, const T *ey, int ny, const T *ez, int nz, const T *R,
-                    int sx, int sy, int sz) {
+// sum_tuv ex_t ey_u ez_v R(t + SX, u + SY, v + SZ) over t < nx, u < ny,
+// v < nz: the loops unrolled to NT per axis with the extents as guards, and
+// terms past R's degree LR dropped, so every index is known at compile time.
+template <int NT, int LR, int SX, int SY, int SZ, typename T>
+KINT_FN T cosx_hsum_fixed(const T *ex, int nx, const T *ey, int ny, const T *ez, int nz,
+                          const T *R) {
   T s = 0;
-  for (int t = 0; t < nx; ++t) {
-    const T a = ex[t];
-    if (a == T(0))
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    if (t + SX + SY + SZ > LR || t >= nx)
       continue;
     T su = 0;
-    for (int u = 0; u < ny; ++u) {
-      const T b = ey[u];
-      if (b == T(0))
+#pragma unroll
+    for (int u = 0; u < NT; ++u) {
+      if (t + u + SX + SY + SZ > LR || u >= ny)
         continue;
       T sv = 0;
-      for (int v = 0; v < nz; ++v)
-        sv += ez[v] * R[hermite_index(t + sx, u + sy, v + sz)];
-      su += b * sv;
+#pragma unroll
+      for (int v = 0; v < NT; ++v)
+        if (t + u + v + SX + SY + SZ <= LR && v < nz)
+          sv += ez[v] * R[hermite_index(t + SX, u + SY, v + SZ)];
+      su += ey[u] * sv;
     }
-    s += a * su;
+    s += ex[t] * su;
   }
   return s;
+}
+
+// The second derivatives' 21 sums: c < 6 B B (d <= f), 6 + 3 d + f B C,
+// 15 + c' C C: per axis the B-derivative order o and the point's shift s.
+struct CosxCombo {
+  int o[3], s[3];
+  bool neg;
+};
+KINT_FN constexpr CosxCombo cosx_combo(int c) {
+  constexpr int D[6] = {0, 0, 0, 1, 1, 2}, F[6] = {0, 1, 2, 1, 2, 2};
+  CosxCombo r{{0, 0, 0}, {0, 0, 0}, false};
+  if (c < 6) {
+    ++r.o[D[c]];
+    ++r.o[F[c]];
+  } else if (c < 15) {
+    ++r.o[(c - 6) / 3];
+    ++r.s[(c - 6) % 3];
+    r.neg = true;
+  } else {
+    ++r.s[D[c - 15]];
+    ++r.s[F[c - 15]];
+  }
+  return r;
 }
 
 // The primitive's exponent for the operator, its prefactor scaled to it
@@ -155,29 +184,35 @@ template <int LA, int LB, bool PURE, typename Real> struct CosxHessDerivKernel {
         pq.compute(k.cd.prim + 11 * size_t(q), k.ab[2 * size_t(q) + 1], C, k.omega2, k.boys_f32);
       else
         pq.compute(k.cd.prim + 11 * size_t(q), k.ab[2 * size_t(q) + 1], C, k.omega2, k.boys);
+      constexpr int NE = LA + LB + 2; // the e vectors' length
+#pragma unroll 1
       for (int ia = 0; ia < NCA; ++ia) {
         const auto ci = cart_powers(LA, ia);
+#pragma unroll 1
         for (int ib = 0; ib < NCB; ++ib) {
           const auto cj = cart_powers(LB, ib);
           const int I[3] = {ci.x, ci.y, ci.z}, J[3] = {cj.x, cj.y, cj.z};
-          Real e0[3][NT], e1[3][NT];
+          Real e[2][3][NE]; // [order][axis]
           int n0[3];
+#pragma unroll
           for (int d = 0; d < 3; ++d) {
-            cosx_axis_vectors<LA, LB + 1, Real>(pq.E[d], I[d], J[d], pq.b2, e0[d], e1[d],
+            cosx_axis_vectors<LA, LB + 1, Real>(pq.E[d], I[d], J[d], pq.b2, e[0][d], e[1][d],
                                                 nullptr);
             n0[d] = I[d] + J[d] + 1;
           }
           const int iab = ia * NCB + ib;
           const Real *R = pq.R;
-          dB[0][iab] +=
-              pq.pref * cosx_hsum(e1[0], n0[0] + 1, e0[1], n0[1], e0[2], n0[2], R, 0, 0, 0);
-          dB[1][iab] +=
-              pq.pref * cosx_hsum(e0[0], n0[0], e1[1], n0[1] + 1, e0[2], n0[2], R, 0, 0, 0);
-          dB[2][iab] +=
-              pq.pref * cosx_hsum(e0[0], n0[0], e0[1], n0[1], e1[2], n0[2] + 1, R, 0, 0, 0);
-          for (int d = 0; d < 3; ++d)
-            dC[d][iab] -= pq.pref * cosx_hsum(e0[0], n0[0], e0[1], n0[1], e0[2], n0[2], R,
-                                              d == 0, d == 1, d == 2);
+          // d < 3: B along d; d >= 3: the point along d - 3
+          static_for<6>([&](auto c) {
+            constexpr int d = decltype(c)::value;
+            constexpr int o[3] = {d == 0, d == 1, d == 2}, sh[3] = {d == 3, d == 4, d == 5};
+            const Real v = cosx_hsum_fixed<NE, L + 1, sh[0], sh[1], sh[2], Real>(
+                e[o[0]][0], n0[0] + o[0], e[o[1]][1], n0[1] + o[1], e[o[2]][2], n0[2] + o[2], R);
+            if constexpr (d < 3)
+              dB[d][iab] += pq.pref * v;
+            else
+              dC[d - 3][iab] -= pq.pref * v;
+          });
         }
       }
     }
@@ -341,8 +376,10 @@ template <int LA, int LB, bool PURE, typename Real> struct CosxHessSecondKernel 
       else
         pq.compute(k.cd.prim + 11 * size_t(q), k.ab[2 * size_t(q) + 1], C, k.omega2, k.boys);
       const Real *R = pq.R;
+#pragma unroll 1
       for (int ia = 0; ia < NCA; ++ia) {
         const auto ci = cart_powers(LA, ia);
+#pragma unroll 1
         for (int ib = 0; ib < NCB; ++ib) {
           const Real wab = pq.pref * Wc[ia * NCB + ib];
           if (wab == Real(0))
@@ -351,37 +388,22 @@ template <int LA, int LB, bool PURE, typename Real> struct CosxHessSecondKernel 
           const int I[3] = {ci.x, ci.y, ci.z}, J[3] = {cj.x, cj.y, cj.z};
           Real e[3][3][NT]; // [order][axis]
           int n[3];
+#pragma unroll
           for (int d = 0; d < 3; ++d) {
             cosx_axis_vectors<LA, LB + 2, Real>(pq.E[d], I[d], J[d], pq.b2, e[0][d], e[1][d],
                                                 e[2][d]);
             n[d] = I[d] + J[d] + 1;
           }
-          constexpr int sym3[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
-          // B B: the orders of each axis, d and f
-          for (int d = 0; d < 3; ++d)
-            for (int f = d; f < 3; ++f) {
-              int o[3] = {0, 0, 0};
-              ++o[d];
-              ++o[f];
-              sum[sym3[d][f]] +=
-                  wab * cosx_hsum(e[o[0]][0], n[0] + o[0], e[o[1]][1], n[1] + o[1], e[o[2]][2],
-                                  n[2] + o[2], R, 0, 0, 0);
-            }
-          // B C: B's derivative along d, the point's along f
-          for (int d = 0; d < 3; ++d) {
-            int o[3] = {0, 0, 0};
-            ++o[d];
-            for (int f = 0; f < 3; ++f)
-              sum[6 + 3 * d + f] -=
-                  wab * cosx_hsum(e[o[0]][0], n[0] + o[0], e[o[1]][1], n[1] + o[1], e[o[2]][2],
-                                  n[2] + o[2], R, f == 0, f == 1, f == 2);
-          }
-          // C C
-          for (int d = 0; d < 3; ++d)
-            for (int f = d; f < 3; ++f)
-              sum[15 + sym3[d][f]] +=
-                  wab * cosx_hsum(e[0][0], n[0], e[0][1], n[1], e[0][2], n[2], R,
-                                  (d == 0) + (f == 0), (d == 1) + (f == 1), (d == 2) + (f == 2));
+          static_for<21>([&](auto c) {
+            constexpr CosxCombo q = cosx_combo(decltype(c)::value);
+            const Real v = cosx_hsum_fixed<NT, L + 2, q.s[0], q.s[1], q.s[2], Real>(
+                e[q.o[0]][0], n[0] + q.o[0], e[q.o[1]][1], n[1] + q.o[1], e[q.o[2]][2],
+                n[2] + q.o[2], R);
+            if constexpr (q.neg)
+              sum[decltype(c)::value] -= wab * v;
+            else
+              sum[decltype(c)::value] += wab * v;
+          });
         }
       }
     }

@@ -94,6 +94,13 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   auto mm = [&](Op ta, Op tb, int m, int n, int k, double alpha, const double *A, int lda,
                 const double *B, int ldb, double beta, double *C, int ldc) {
     if (m > 0 && n > 0 && k > 0)
+      linalg::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc,
+                   device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64);
+  };
+  // native: thin products over many points, which emulation does not speed up
+  auto mm64 = [&](Op ta, Op tb, int m, int n, int k, double alpha, const double *A, int lda,
+                  const double *B, int ldb, double beta, double *C, int ldc) {
+    if (m > 0 && n > 0 && k > 0)
       linalg::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
   };
   auto bmm = [&](Op ta, Op tb, int m, int n, int k, double alpha, const double *A, int lda,
@@ -207,15 +214,32 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   Kokkos::View<float *, MemSpace> mF("hess_maxF", size_t(nbmax) * nsh);
   // fp32 integrals: A C_o from an fp32 C_o into an fp32 GC
   using FV = Kokkos::View<float *, MemSpace>;
-  FV Cof("hess_Cof", fp32 ? size_t(nbf) * no : 1), GCf("hess_GCf", fp32 ? P1 * nn * no : 1);
+  // and C_o^T in fp32 (rows padded to JT) for the products against C_o
+  const int ldt = (no + 15) / 16 * 16;
+  FV Cof("hess_Cof", fp32 ? size_t(nbf) * no : 1), GCf("hess_GCf", fp32 ? P1 * nn * no : 1),
+      CoTf("hess_CoTf", fp32 ? size_t(ldt) * nbf : 1);
   if (fp32) {
     const double *c = Co.data();
-    float *cf = Cof.data();
+    float *cf = Cof.data(), *ct = CoTf.data();
     Kokkos::parallel_for(
-        "kint::cosx::hess_cof", Policy(0, size_t(nbf) * no),
-        KOKKOS_LAMBDA(const size_t i) { cf[i] = float(c[i]); });
+        "kint::cosx::hess_cof", Policy(0, size_t(nbf) * no), KOKKOS_LAMBDA(const size_t i) {
+          cf[i] = float(c[i]);
+          ct[i / nbf + size_t(ldt) * (i % nbf)] = float(c[i]);
+        });
   }
+  // out_x = A_x C_o (np x no) for nx A's (np x nbf) blk apart: in fp32 with
+  // fp32 integrals, whose A are only fp32-accurate
+  auto co_product = [&](const auto *A, const DV &o, int np, int nx) {
+    using TA = std::remove_cv_t<std::remove_pointer_t<decltype(A)>>;
+    using K = detail::CoProductKernel<TA>;
+    Kokkos::parallel_for("kint::cosx::hess_co_product", Policy(0, K::size(np, no, nx)),
+                         K{A, CoTf.data(), o.data(), np, nbf, no, ldt, nx});
+  };
   DV R0 = dv("hess_R0", 6 * nn * no);
+  DV bscr = dv("hess_becke_scratch", natom > 1 ? P1 * 6 * natom : 0);
+  // the Fock derivatives' products, one GEMM each over every coordinate:
+  // FA[mu + nbf (j + no X)] and FB[mu + nbf (X + n3 j)]
+  DV FA = dv("hess_FA", nn * no * n3), FB = dv("hess_FB", nn * no * n3);
   // the second derivatives' rows: about a thousand teams per class launch,
   // as far as ~512 MB of rows allow
   const size_t rowsz = size_t(n3) * n3;
@@ -228,7 +252,7 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   DV rows = dv("hess_rows", size_t(nbmax) * nseg * NW * rowsz);
   const int team = std::min(256, (maxb + 31) / 32 * 32);
 
-  double tphase[8] = {};
+  double tphase[12] = {};
   Kokkos::Timer timer;
   auto lap = [&](int i) {
     if (im.profile) {
@@ -321,14 +345,34 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
         im.esp_chunk(b0, nb, g0, np, Co.data(), GC.data(), sc, false, omega * omega, m);
       }
     }
-    bmm(Op::N, Op::N, np, no, nbf, 1.0, GC.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
-        MG.data(), np, (long long)onp, no);
+    if (fp32)
+      co_product(GCf.data(), MG, np, no);
+    else
+      bmm(Op::N, Op::N, np, no, nbf, 1.0, GC.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
+          MG.data(), np, (long long)onp, no);
     lap(1);
     // A u, A v, their C_o^T, and A u^c, A v^c (TU, TV), C_o^T A v^c
     auto product = [&](const DV &G, int W, const DV &vec, int nc, DV &o, bool acc) {
-      Kokkos::parallel_for("kint::cosx::hess_product", Policy(0, size_t(np) * W),
-                           detail::PointProductKernel{G.data(), vec.data(), o.data(), np, W, no,
-                                                      nc, acc});
+      auto run = [&](auto *g, auto ct) {
+        using K = detail::PointProductKernel<std::remove_cv_t<std::remove_pointer_t<decltype(g)>>,
+                                             decltype(ct)::value>;
+        Kokkos::parallel_for("kint::cosx::hess_product", Policy(0, K::size(np, W, nc)),
+                             K{g, vec.data(), o.data(), np, W, no, nc, acc});
+      };
+      // with fp32 integrals A C_o is itself only fp32-accurate: its products
+      // in fp32
+      const bool f = fp32 && G.data() == GC.data();
+      if (nc == 1) {
+        if (f)
+          run(GCf.data(), std::integral_constant<int, 1>{});
+        else
+          run(G.data(), std::integral_constant<int, 1>{});
+      } else {
+        if (f)
+          run(GCf.data(), std::integral_constant<int, 8>{});
+        else
+          run(G.data(), std::integral_constant<int, 8>{});
+      }
     };
     product(GC, nbf, psi, 1, GU, false);
     product(GC, nbf, chi, 1, GV, false);
@@ -439,8 +483,9 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
                          detail::HessEfKernel{Xd.data(), H1.data(), U.data(), TV.data(),
                                               GUCo.data(), chik.data(), d_abf_off.data(),
                                               d_abf.data(), Ef.data(), np, nbf, no, blk});
-    bmm(Op::N, Op::N, np, nbf, nbf, 1.0, Xd.data(), np, (long long)blk, Bm.data(), nbf, 0, 0.0,
-        Bd.data(), np, (long long)blk, 3);
+    for (int a = 0; a < 3; ++a)
+      mm(Op::N, Op::N, np, nbf, nbf, 1.0, Xd.data() + a * blk, np, Bm.data(), nbf, 0.0,
+         Bd.data() + a * blk, np);
     Kokkos::parallel_for("kint::cosx::hess_basis_pairs", MD2({0, 0}, {np, natom}),
                          detail::HessBasisPairKernel{X2.data(), H1.data(), Xd.data(), Bd.data(),
                                                      d_abf_off.data(), d_abf.data(), pts, q.data(),
@@ -462,22 +507,28 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
       mm(Op::T, Op::N, 3 * nbf, 3 * nbf, np, 1.0, Xd.data(), np, X2.data(), np, 1.0, G2.data(),
          3 * nbf);
     }
-    bmm(Op::N, Op::N, np, no, nbf, 1.0, TV.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
-        TVCo.data(), np, (long long)onp, n3);
-    bmm(Op::N, Op::N, np, no, nbf, 1.0, TU.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
-        TUCo.data(), np, (long long)onp, n3);
+    if (fp32) {
+      co_product(TV.data(), TVCo, np, n3);
+      co_product(TU.data(), TUCo, np, n3);
+    } else {
+      bmm(Op::N, Op::N, np, no, nbf, 1.0, TV.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
+          TVCo.data(), np, (long long)onp, n3);
+      bmm(Op::N, Op::N, np, no, nbf, 1.0, TU.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
+          TUCo.data(), np, (long long)onp, n3);
+    }
     lap(5);
 
     // the partition weights' derivatives, the points moving
-    Kokkos::deep_copy(Kokkos::subview(dW, std::make_pair(size_t(0), size_t(np) * n3)), 0.0);
+    // (a thread per point)
     if (natom > 1) {
       detail::BeckeGradKernel<double> bk{gd.atoms, gd.points, gd.batch_offset, gd.batch_atom,
                                          {},       {},        becke_tab.data(), natom, b0};
-      Kokkos::parallel_for(
-          "kint::cosx::hess_becke",
-          Team(nb, detail::BeckeDerivKernel::team_size(natom)).set_scratch_size(
-              0, Kokkos::PerTeam(detail::BeckeDerivKernel::scratch_bytes(natom))),
-          detail::BeckeDerivKernel{bk, dW.data(), g0, np});
+      Kokkos::parallel_for("kint::cosx::hess_becke", Policy(0, np),
+                           detail::BeckeDerivPointKernel{bk, gd.points.data() + 4 * size_t(g0),
+                                                         d_parent.data(), np, dW.data(),
+                                                         bscr.data()});
+    } else {
+      Kokkos::deep_copy(Kokkos::subview(dW, std::make_pair(size_t(0), size_t(np) * n3)), 0.0);
     }
     // the points move with their atoms
     auto project = [&](const DV &a, int K) {
@@ -504,10 +555,10 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
     // the products' second derivatives, and the weights' cross terms
     {
       const int K = int(onp);
-      mm(Op::T, Op::N, n3, n3, K, 1.0, psik.data(), K, TVCo.data(), K, 1.0, Hs.data(), n3);
-      mm(Op::T, Op::N, n3, n3, K, 1.0, chik.data(), K, TUCo.data(), K, 1.0, Hs.data(), n3);
-      mm(Op::T, Op::N, n3, n3, K, -1.0, psik.data(), K, GVkCo.data(), K, 1.0, Hs.data(), n3);
-      mm(Op::T, Op::N, n3, n3, np, 1.0, dW.data(), np, Ef.data(), np, 1.0, Hs.data(), n3);
+      mm64(Op::T, Op::N, n3, n3, K, 1.0, psik.data(), K, TVCo.data(), K, 1.0, Hs.data(), n3);
+      mm64(Op::T, Op::N, n3, n3, K, 1.0, chik.data(), K, TUCo.data(), K, 1.0, Hs.data(), n3);
+      mm64(Op::T, Op::N, n3, n3, K, -1.0, psik.data(), K, GVkCo.data(), K, 1.0, Hs.data(), n3);
+      mm64(Op::T, Op::N, n3, n3, np, 1.0, dW.data(), np, Ef.data(), np, 1.0, Hs.data(), n3);
     }
     lap(6);
 
@@ -544,20 +595,32 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
     }
     {
       double *F = out.F.data();
-      const long long fs = (long long)(nbf * fcol), ldp = (long long)onp, lb = (long long)blk;
-      const size_t mid = size_t(nbf) * no, right = 2 * mid;
-      bmm(Op::T, Op::N, nbf, no, np, 1.0, X.data(), np, 0, TVCo.data(), np, ldp, 1.0, F, nbf, fs,
-          n3);
-      bmm(Op::T, Op::N, nbf, no, np, 1.0, GV.data(), np, 0, psik.data(), np, ldp, 1.0, F, nbf, fs,
-          n3);
-      bmm(Op::T, Op::N, nbf, no, np, 1.0, TV.data(), np, lb, wpsi.data(), np, 0, 1.0, F, nbf, fs,
-          n3);
-      bmm(Op::T, Op::N, nbf, no, np, 1.0, X.data(), np, 0, TUCo.data(), np, ldp, 1.0, F + mid, nbf,
-          fs, n3);
-      bmm(Op::T, Op::N, nbf, no, np, 1.0, GU.data(), np, 0, chik.data(), np, ldp, 1.0, F + right,
-          nbf, fs, n3);
-      bmm(Op::T, Op::N, nbf, no, np, 1.0, TU.data(), np, lb, wchi.data(), np, 0, 1.0, F + right,
-          nbf, fs, n3);
+      const size_t mid = size_t(nbf) * no;
+      lap(7);
+      // part k of F (orbital columns k no..): FA, plus FB when with_b
+      auto scatter = [&](int k, bool with_b) {
+        const double *fa = FA.data(), *fb = FB.data();
+        Kokkos::parallel_for(
+            "kint::cosx::hess_fock_scatter", Policy(0, size_t(nbf) * no * n3),
+            KOKKOS_LAMBDA(const size_t i) {
+              const int mu = int(i % nbf), j = int((i / nbf) % no), Xc = int(i / mid);
+              double v = fa[i];
+              if (with_b)
+                v += fb[mu + size_t(nbf) * (Xc + size_t(n3) * j)];
+              F[mu + size_t(nbf) * (size_t(Xc) * fcol + size_t(k) * no + j)] += v;
+            });
+      };
+      const int nx = no * n3, nfx = nbf * n3;
+      mm(Op::T, Op::N, nbf, nx, np, 1.0, X.data(), np, TVCo.data(), np, 0.0, FA.data(), nbf);
+      mm(Op::T, Op::N, nbf, nx, np, 1.0, GV.data(), np, psik.data(), np, 1.0, FA.data(), nbf);
+      mm(Op::T, Op::N, nfx, no, np, 1.0, TV.data(), np, wpsi.data(), np, 0.0, FB.data(), nfx);
+      scatter(0, true);
+      mm(Op::T, Op::N, nbf, nx, np, 1.0, X.data(), np, TUCo.data(), np, 0.0, FA.data(), nbf);
+      scatter(1, false);
+      mm(Op::T, Op::N, nbf, nx, np, 1.0, GU.data(), np, chik.data(), np, 0.0, FA.data(), nbf);
+      mm(Op::T, Op::N, nfx, no, np, 1.0, TU.data(), np, wchi.data(), np, 0.0, FB.data(), nfx);
+      scatter(2, true);
+      lap(8);
       // the basis functions differentiated themselves: rows of each atom's
       // functions, and for each parent all rows (the points moving)
       for (int a = 0; a < 3; ++a) {
@@ -577,6 +640,7 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
               Fx[mu + size_t(nbf) * (no + j)] += r0[(3 + a) * mid + mu + size_t(nbf) * j];
             });
       }
+      lap(9);
       for (int s = 0; s < nsegp; ++s) {
         const int s0 = seg_off[s], len = seg_off[s + 1] - s0, P = seg_atom[s];
         for (int a = 0; a < 3; ++a) {
@@ -588,7 +652,7 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
         }
       }
     }
-    lap(7);
+    lap(10);
   }
 
   // H: the rows' and products' sums, then the per-parent terms on the host
@@ -653,8 +717,13 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
                 "second derivatives %.1f, basis terms %.1f, weights and projection %.1f, Fock "
                 "%.1f ms (%zu chunks)\n",
                 tphase[0] * 1e3, tphase[1] * 1e3, tphase[2] * 1e3, tphase[3] * 1e3,
-                tphase[4] * 1e3, tphase[5] * 1e3, tphase[6] * 1e3, tphase[7] * 1e3,
+                tphase[4] * 1e3, tphase[5] * 1e3, tphase[6] * 1e3,
+                (tphase[7] + tphase[8] + tphase[9] + tphase[10]) * 1e3,
                 chunk.size() - 1);
+  if (im.profile)
+    std::printf("  Fock: right-hand sides %.1f, products %.1f, atoms' rows %.1f, parents' rows "
+                "%.1f ms\n",
+                tphase[7] * 1e3, tphase[8] * 1e3, tphase[9] * 1e3, tphase[10] * 1e3);
   return out;
 }
 
@@ -735,12 +804,12 @@ Matrix COSXPlan::overlap_derivatives(const Matrix &Y, const std::vector<int> &sh
   auto dv = [](const char *name, size_t n) { return DV(name, std::max<size_t>(n, 1)); };
   DV X = dv("sx_X", P1 * nn), Xd = dv("sx_Xd", 3 * P1 * nn), X2 = dv("sx_X2", 6 * P1 * nn),
      phiY = dv("sx_phiY", P1 * nc), wphiY = dv("sx_wphiY", P1 * nc), R = dv("sx_R", P1 * ncx),
-     dW = dv("sx_dW", P1 * n3);
+     dW = dv("sx_dW", P1 * n3), bscr = dv("sx_becke_scratch", natom > 1 ? P1 * 6 * natom : 0);
   // per segment of one parent: (d_a phi)^T w phi Y, a = x, y, z
   DV M = dv("sx_M", 3 * nn * nc);
 
   for (size_t ci = 0; ci + 1 < chunk.size(); ++ci) {
-    const int b0 = chunk[ci], b1 = chunk[ci + 1], nb = b1 - b0;
+    const int b0 = chunk[ci], b1 = chunk[ci + 1];
     const int g0 = bo[b0], np = bo[b1] - g0;
     const size_t blk = size_t(np) * nbf, cnp = size_t(np) * nc;
     std::vector<int> parent(np), seg_off{0}, seg_atom;
@@ -776,15 +845,15 @@ Matrix COSXPlan::overlap_derivatives(const Matrix &Y, const std::vector<int> &sh
                                                      n3, blk});
     Kokkos::parallel_for("kint::cosx::sx_project", Policy(0, cnp),
                          detail::ProjectKernel{R.data(), d_parent.data(), np, nc, natom});
-    Kokkos::deep_copy(Kokkos::subview(dW, std::make_pair(size_t(0), size_t(np) * n3)), 0.0);
     if (natom > 1) {
       detail::BeckeGradKernel<double> bk{gd.atoms, gd.points, gd.batch_offset, gd.batch_atom,
                                          {},       {},        becke_tab.data(), natom, b0};
-      Kokkos::parallel_for(
-          "kint::cosx::sx_becke",
-          Team(nb, detail::BeckeDerivKernel::team_size(natom)).set_scratch_size(
-              0, Kokkos::PerTeam(detail::BeckeDerivKernel::scratch_bytes(natom))),
-          detail::BeckeDerivKernel{bk, dW.data(), g0, np});
+      Kokkos::parallel_for("kint::cosx::sx_becke", Policy(0, np),
+                           detail::BeckeDerivPointKernel{bk, gd.points.data() + 4 * size_t(g0),
+                                                         d_parent.data(), np, dW.data(),
+                                                         bscr.data()});
+    } else {
+      Kokkos::deep_copy(Kokkos::subview(dW, std::make_pair(size_t(0), size_t(np) * n3)), 0.0);
     }
     // R_X = w Yk_X + dW_X phi Y, then F += phi^T R
     {
