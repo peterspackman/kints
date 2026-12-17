@@ -337,6 +337,12 @@ public:
   // column-major host arrays, G_k = V1_k C_o. fp32: fp32 products.
   void set_response_orbitals(const double *Co, int nocc, bool fp32);
   void response(const double *Cx, int nd, double *G) const;
+  // The closed-shell XC Hessian terms (kint::XCPlan::hessian_terms) for
+  // D = 2 C_o C_o^T (Co nbf x nocc), LDA or GGA: H (3 natom x 3 natom) and
+  // e (per point, the constructor's order), or null for neither; F
+  // (nbf x nocc 3 natom), or null.
+  void hessian_terms(const double *Co, int nocc, double density_threshold, double *H, double *F,
+                     double *e) const;
 
 private:
   struct Impl;

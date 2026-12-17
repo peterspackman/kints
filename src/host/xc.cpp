@@ -21,6 +21,7 @@ struct XC::Impl {
   kint::Basis ao;
   kint::MolecularGrid grid;
   std::unique_ptr<kint::XCPlan> plan;
+  std::vector<int> shell_atom; // the atom at each shell's centre
   mutable std::vector<kint::Matrix> D, V, L;
   mutable kint::Matrix Cx, G;
   int nocc{0};
@@ -50,6 +51,20 @@ XC::XC(const std::vector<Shell> &ao, bool pure, const std::vector<Atom> &atoms,
   initialize();
   auto &im = *m_impl;
   im.ao = to_basis(ao, pure);
+  for (const auto &sh : ao) {
+    int best = 0;
+    double dmin = 1e300;
+    for (size_t a = 0; a < atoms.size(); ++a) {
+      double d = 0;
+      for (int k = 0; k < 3; ++k)
+        d += (sh.center[k] - atoms[a].r[k]) * (sh.center[k] - atoms[a].r[k]);
+      if (d < dmin) {
+        dmin = d;
+        best = int(a);
+      }
+    }
+    im.shell_atom.push_back(best);
+  }
   std::vector<kint::Atom> ka;
   for (const auto &a : atoms)
     ka.push_back({a.Z, a.r});
@@ -130,6 +145,26 @@ void XC::set_response_orbitals(const double *Co, int nocc, bool fp32) {
   im.nocc = nocc;
   im.plan->set_response_orbitals(C, fp32 ? kint::XCOptions::Precision::FP32
                                          : kint::XCOptions::Precision::FP64);
+}
+
+void XC::hessian_terms(const double *Co, int nocc, double density_threshold, double *H,
+                       double *F, double *e) const {
+  auto &im = *m_impl;
+  const int n = im.ao.nbf(), n3 = 3 * int(im.grid.device().atoms.extent(0));
+  kint::Matrix C(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::hess_Co"), n, nocc);
+  if (nocc > 0)
+    Kokkos::deep_copy(C, ConstHostMatrix(Co, n, nocc));
+  const auto t = im.plan->hessian_terms(C, im.shell_atom, density_threshold, H != nullptr,
+                                        F != nullptr);
+  if (H) {
+    Kokkos::deep_copy(HostMatrix(H, n3, n3), t.H);
+    Kokkos::deep_copy(
+        Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+            e, im.grid.npoints()),
+        Kokkos::subview(t.e, std::make_pair(0, im.grid.npoints())));
+  }
+  if (F)
+    Kokkos::deep_copy(HostMatrix(F, n, size_t(nocc) * n3), t.F);
 }
 
 void XC::response(const double *Cx, int nd, double *G) const {

@@ -15,7 +15,7 @@ namespace kint::detail::xc {
 // ld = nq np), so [X; dX] is one nq np x nf matrix. T: X's type and the
 // arithmetic's, but for the displacements and exponents' arguments.
 template <int DERIV, typename T = double> struct Collocation {
-  static constexpr int NQ = DERIV == 0 ? 1 : DERIV == 1 ? 4 : 10;
+  static constexpr int NQ = DERIV == 0 ? 1 : DERIV == 1 ? 4 : DERIV == 2 ? 10 : 20;
   Basis::Device bs;
   bool pure;
   const double *pts; // x, y, z, w per point, from the chunk's first
@@ -25,18 +25,21 @@ template <int DERIV, typename T = double> struct Collocation {
   size_t blk;
   T *X;
 
-  // q = 0: phi; 1-3: d/dx, d/dy, d/dz; 4-9: xx, xy, xz, yy, yz, zz
-  template <int L> KINT_FN void shell_values(int g, int col, const T *dd, T R, T dR, T ddR) const {
+  // q = 0: phi; 1-3: d/dx, d/dy, d/dz; 4-9: xx, xy, xz, yy, yz, zz; 10-19:
+  // xxx, xxy, xxz, xyy, xyz, xzz, yyy, yyz, yzz, zzz
+  template <int L>
+  KINT_FN void shell_values(int g, int col, const T *dd, T R, T dR, T ddR, T dddR) const {
     constexpr int NC = ncart(L);
     T c[NQ][NC];
 #pragma unroll
     for (int k = 0; k < NC; ++k) {
       const auto pw = cart_powers(L, k);
       const int e[3] = {pw.x, pw.y, pw.z};
-      T m[3][3]; // per axis: x^n, n x^(n-1), n (n-1) x^(n-2)
+      T m[3][4]; // per axis: x^n, n x^(n-1), n (n-1) x^(n-2), n (n-1) (n-2) x^(n-3)
       for (int d = 0; d < 3; ++d) {
-        T xn = 1, xn1 = 0, xn2 = 0;
+        T xn = 1, xn1 = 0, xn2 = 0, xn3 = 0;
         for (int i = 0; i < e[d]; ++i) {
+          xn3 = xn2;
           xn2 = xn1;
           xn1 = xn;
           xn *= dd[d];
@@ -44,6 +47,7 @@ template <int DERIV, typename T = double> struct Collocation {
         m[d][0] = xn;
         m[d][1] = e[d] * xn1;
         m[d][2] = e[d] * (e[d] - 1) * xn2;
+        m[d][3] = e[d] * (e[d] - 1) * (e[d] - 2) * xn3;
       }
       const T P = m[0][0] * m[1][0] * m[2][0];
       c[0][k] = P * R;
@@ -70,6 +74,47 @@ template <int DERIV, typename T = double> struct Collocation {
             c[4 + h][k] = Pij * R + (Pd[i] * dd[j] + Pd[j] * dd[i]) * dR +
                           P * (dd[i] * dd[j] * ddR + (i == j ? dR : T(0)));
           }
+          if constexpr (DERIV >= 3) {
+            // Leibniz over the monomial P and the radial factor: per
+            // multi-index alpha, sum_beta C(alpha, beta) P_beta R_(alpha - beta),
+            // R_i = x_i dR, R_ij = x_i x_j ddR + delta_ij dR,
+            // R_ijk = x_i x_j x_k dddR + (delta_ij x_k + delta_ik x_j + delta_jk x_i) ddR
+            constexpr int A3[10][3] = {{3, 0, 0}, {2, 1, 0}, {2, 0, 1}, {1, 2, 0}, {1, 1, 1},
+                                       {1, 0, 2}, {0, 3, 0}, {0, 2, 1}, {0, 1, 2}, {0, 0, 3}};
+            constexpr int binom[4][4] = {{1, 0, 0, 0}, {1, 1, 0, 0}, {1, 2, 1, 0}, {1, 3, 3, 1}};
+            auto radial = [&](int gx, int gy, int gz) -> T {
+              int idx[3], n = 0;
+              for (int r = 0; r < gx; ++r)
+                idx[n++] = 0;
+              for (int r = 0; r < gy; ++r)
+                idx[n++] = 1;
+              for (int r = 0; r < gz; ++r)
+                idx[n++] = 2;
+              if (n == 0)
+                return R;
+              if (n == 1)
+                return dd[idx[0]] * dR;
+              if (n == 2)
+                return dd[idx[0]] * dd[idx[1]] * ddR + (idx[0] == idx[1] ? dR : T(0));
+              return dd[idx[0]] * dd[idx[1]] * dd[idx[2]] * dddR +
+                     ((idx[0] == idx[1] ? dd[idx[2]] : T(0)) +
+                      (idx[0] == idx[2] ? dd[idx[1]] : T(0)) +
+                      (idx[1] == idx[2] ? dd[idx[0]] : T(0))) *
+                         ddR;
+            };
+            for (int h = 0; h < 10; ++h) {
+              T v = 0;
+              for (int bx = 0; bx <= A3[h][0]; ++bx)
+                for (int by = 0; by <= A3[h][1]; ++by)
+                  for (int bz = 0; bz <= A3[h][2]; ++bz) {
+                    const T cb = T(binom[A3[h][0]][bx] * binom[A3[h][1]][by] *
+                                   binom[A3[h][2]][bz]);
+                    v += cb * m[0][bx] * m[1][by] * m[2][bz] *
+                         radial(A3[h][0] - bx, A3[h][1] - by, A3[h][2] - bz);
+                  }
+              c[10 + h][k] = v;
+            }
+          }
         }
       }
     }
@@ -92,7 +137,7 @@ template <int DERIV, typename T = double> struct Collocation {
     // in float with its argument's rounding corrected to first order, and
     // the products with the coefficient and exponent stay double: rounding
     // either to float would bias every point alike.
-    T R = 0, dR = 0, ddR = 0;
+    T R = 0, dR = 0, ddR = 0, dddR = 0;
     const int p0 = bs.first_prim(s);
     for (int p = p0; p < p0 + bs.nprim(s); ++p) {
       const double a = bs.exponent(p), e = a * r2;
@@ -107,25 +152,27 @@ template <int DERIV, typename T = double> struct Collocation {
         R += T(t);
         dR -= T(2.0 * a * t);
         ddR += T(4.0 * a * a * t);
+        if constexpr (DERIV >= 3)
+          dddR -= T(8.0 * a * a * a * t);
       }
     }
     const T ddt[3] = {T(dd[0]), T(dd[1]), T(dd[2])};
     const int col = first[k];
     switch (bs.l(s)) {
     case 0:
-      shell_values<0>(g, col, ddt, R, dR, ddR);
+      shell_values<0>(g, col, ddt, R, dR, ddR, dddR);
       break;
     case 1:
-      shell_values<1>(g, col, ddt, R, dR, ddR);
+      shell_values<1>(g, col, ddt, R, dR, ddR, dddR);
       break;
     case 2:
-      shell_values<2>(g, col, ddt, R, dR, ddR);
+      shell_values<2>(g, col, ddt, R, dR, ddR, dddR);
       break;
     case 3:
-      shell_values<3>(g, col, ddt, R, dR, ddR);
+      shell_values<3>(g, col, ddt, R, dR, ddR, dddR);
       break;
     case 4:
-      shell_values<4>(g, col, ddt, R, dR, ddR);
+      shell_values<4>(g, col, ddt, R, dR, ddR, dddR);
       break;
     default:
       break;

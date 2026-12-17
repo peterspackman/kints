@@ -153,6 +153,18 @@ struct XCGradient {
   std::vector<double> energy_density;
 };
 
+// The closed-shell XC energy's nuclear Hessian and potential derivatives
+// (XCPlan::hessian_terms), coordinates X = 3 A + d.
+struct XCHessianTerms {
+  // d2 E_xc / dX dY but for the partition weights' second derivatives
+  Matrix H;
+  // dV_xc/dX C_o: nbf x no column blocks, X-major
+  Matrix F;
+  // exc rho per point where the weight was kept, else 0 (the grid's caller
+  // order), for the weights' second derivatives sum_g e_g d2 w_g / dX dY
+  Kokkos::View<double *, MemSpace> e;
+};
+
 class XCPlan {
 public:
   XCPlan(const Basis &ao, const MolecularGrid &grid, const xc::Functional &f, XCOptions opts = {});
@@ -199,6 +211,17 @@ public:
   void set_response_orbitals(const Matrix &Co,
                              XCOptions::Precision precision = XCOptions::Precision::FP64);
   void response(const Matrix &Cx, Matrix &G) const;
+
+  // The XC energy's nuclear Hessian terms and the potential's nuclear
+  // derivatives contracted with the occupied orbitals (XCHessianTerms), for
+  // the closed-shell density D = 2 C_o C_o^T (LDA or GGA): the basis
+  // functions move with their atoms (shell_atom: each shell's), the grid's
+  // points with theirs and the partition weights are differentiated to first
+  // order. Points whose density is below density_threshold are dropped.
+  // hessian, fock: which of H (and e) and F to form.
+  XCHessianTerms hessian_terms(const Matrix &Co, const std::vector<int> &shell_atom,
+                               double density_threshold, bool hessian = true,
+                               bool fock = true) const;
 
   int nchunks() const;
   // Largest and mean number of basis functions of a chunk.

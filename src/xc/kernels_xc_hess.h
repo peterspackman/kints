@@ -1,0 +1,369 @@
+#pragma once
+#include "core/env.h"
+
+// Kernels of XCPlan::hessian_terms (restricted, LDA K = 0 or GGA K = 1), on
+// a block of n points of one chunk with its nf functions, its local atoms
+// (those of its functions and the points' parents) and their coordinates
+// X = 3 A + a. Collocation X[q n + g + ldx f] (Collocation<DERIV>'s stacked
+// layout), Yo = X C_o [q n + g + ldy o] for q < NY (1 or 4); per coordinate
+// arrays are arr[g + n (k + K X)] for K components k per point.
+namespace kint::detail::xc {
+
+KINT_FN constexpr int sym3(int i, int j) {
+  return i <= j ? (i == 0 ? j : i == 1 ? 2 + j : 5) : (j == 0 ? i : j == 1 ? 2 + i : 5);
+}
+// the collocation component of d_i d_j d_k phi
+KINT_FN constexpr int third_comp(int i, int j, int k) {
+  int c[3] = {0, 0, 0};
+  ++c[i];
+  ++c[j];
+  ++c[k];
+  constexpr int A3[10][3] = {{3, 0, 0}, {2, 1, 0}, {2, 0, 1}, {1, 2, 0}, {1, 1, 1},
+                             {1, 0, 2}, {0, 3, 0}, {0, 2, 1}, {0, 1, 2}, {0, 0, 3}};
+  for (int h = 0; h < 10; ++h)
+    if (A3[h][0] == c[0] && A3[h][1] == c[1] && A3[h][2] == c[2])
+      return 10 + h;
+  return -1;
+}
+
+// rho = 2 sum_o Yo_0^2 and grad rho = 4 sum_o Yo_0 Yo_d (D = 2 C_o C_o^T)
+template <int K> struct HessGround {
+  const double *Yo;
+  int ldy, n, no;
+  double *rho, *sigma, *grad; // grad[3 g + d]
+  KINT_FN void operator()(const int g) const {
+    double r = 0, gr[3] = {0, 0, 0};
+    for (int o = 0; o < no; ++o) {
+      const double *y = Yo + g + size_t(ldy) * o;
+      r += y[0] * y[0];
+      if constexpr (K >= 1)
+        for (int d = 0; d < 3; ++d)
+          gr[d] += y[0] * y[size_t(1 + d) * n];
+    }
+    rho[g] = 2.0 * r;
+    if constexpr (K >= 1) {
+      for (int d = 0; d < 3; ++d)
+        grad[3 * g + d] = 4.0 * gr[d];
+      sigma[g] = 16.0 * (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
+    }
+  }
+};
+
+// The ground state's potential coefficients c0 (weighted) and cu (not), the
+// weight ws (0 where the density is below the threshold) and the integrand
+// e = exc rho at the grid's own index.
+template <int K> struct HessCoef {
+  const double *pts; // block's first
+  const double *rho, *grad, *exc, *vrho, *vsigma;
+  const int *source; // block's first
+  int n;
+  double thr;
+  double *c0, *cu, *ws, *e; // c0[q n + g]
+  KINT_FN void operator()(const int g) const {
+    const double w = pts[4 * g + 3];
+    const bool live = rho[g] >= thr && w != 0.0;
+    const double wl = live ? w : 0.0;
+    ws[g] = wl;
+    if (e)
+      e[source[g]] = live ? exc[g] * rho[g] : 0.0;
+    const double vr = live ? vrho[g] : 0.0;
+    cu[g] = 0.5 * vr;
+    c0[g] = 0.5 * wl * vr;
+    if constexpr (K >= 1) {
+      const double vs = live ? vsigma[g] : 0.0;
+      for (int d = 0; d < 3; ++d) {
+        cu[size_t(1 + d) * n + g] = 2.0 * vs * grad[3 * g + d];
+        c0[size_t(1 + d) * n + g] = 2.0 * wl * vs * grad[3 * g + d];
+      }
+    }
+  }
+};
+
+// psi[g + n (o + no (NP A + q))] = sum_(mu on A) X_c(q)(g, mu) C_o(mu, o):
+// q < 3 the gradient's component q, q >= 3 the second derivative q - 3.
+struct HessAtomPsi {
+  const double *X, *C; // C: the chunk's rows of C_o, nf x no
+  const int *afn_off, *afn;
+  int ldx, n, nf, no, np_; // np_: components per atom (3 or 9)
+  double *psi;
+  KINT_FN void operator()(const int g, const int j) const {
+    const int o = j % no, aq = j / no;
+    const int A = aq / np_, q = aq % np_;
+    const int c = q < 3 ? 1 + q : 4 + (q - 3);
+    double s = 0;
+    for (int k = afn_off[A]; k < afn_off[A + 1]; ++k) {
+      const int f = afn[k];
+      s += X[size_t(c) * n + g + size_t(ldx) * f] * C[f + size_t(nf) * o];
+    }
+    psi[g + size_t(n) * j] = s;
+  }
+};
+
+// rho^X = -4 sum_o psi_a Yo_0 and grad_i rho^X = -4 sum_o (psi_ia Yo_0 +
+// psi_a Yo_i), the basis moving and the points fixed: D1[g + n (c + 4 X)]
+// (c = 0 rho, 1-3 grad; one component for an LDA).
+template <int K> struct HessFirst {
+  const double *psi, *Yo;
+  int ldy, n, no, np_;
+  double *D1;
+  KINT_FN void operator()(const int g, const int X) const {
+    constexpr int KC = K >= 1 ? 4 : 1;
+    const int A = X / 3, a = X % 3;
+    const double *pa = psi + g + size_t(n) * no * (np_ * A + a);
+    double r = 0, gi[3] = {0, 0, 0};
+    for (int o = 0; o < no; ++o) {
+      const double y0 = Yo[g + size_t(ldy) * o], p = pa[size_t(n) * o];
+      r += p * y0;
+      if constexpr (K >= 1)
+        for (int i = 0; i < 3; ++i) {
+          const double pia = psi[g + size_t(n) * (o + size_t(no) * (np_ * A + 3 + sym3(i, a)))];
+          gi[i] += pia * y0 + p * Yo[g + size_t(1 + i) * n + size_t(ldy) * o];
+        }
+    }
+    double *d = D1 + g + size_t(n) * KC * X;
+    d[0] = -4.0 * r;
+    if constexpr (K >= 1)
+      for (int i = 0; i < 3; ++i)
+        d[size_t(1 + i) * n] = -4.0 * gi[i];
+  }
+};
+
+// arr[g + n (k + K (3 P + a))] -= sum_A arr[g + n (k + K (3 A + a))]: the
+// point moving with its parent P (local index pl[g])
+struct HessLocalProject {
+  double *arr;
+  const int *pl;
+  int n, K, nA;
+  KINT_FN void operator()(const int g, const int k) const {
+    const int P = pl[g];
+    for (int a = 0; a < 3; ++a) {
+      double s = 0;
+      for (int A = 0; A < nA; ++A)
+        s += arr[g + size_t(n) * (k + size_t(K) * (3 * A + a))];
+      arr[g + size_t(n) * (k + size_t(K) * (3 * P + a))] -= s;
+    }
+  }
+};
+
+// The kernel response's coefficients to the first derivatives D1 (as
+// ResponseCoefficients): cX[g + n (q + NQ X)]
+template <int K> struct HessRespCoef {
+  const double *D1, *ws, *grad, *vsigma, *v2;
+  int n;
+  double *cX;
+  KINT_FN void operator()(const int g, const int X) const {
+    constexpr int KC = K >= 1 ? 4 : 1, M = K + 1, NH = M * (M + 1) / 2;
+    const double *d = D1 + g + size_t(n) * KC * X;
+    double x[2] = {d[0], 0.0};
+    if constexpr (K >= 1)
+      for (int i = 0; i < 3; ++i)
+        x[1] += 2.0 * grad[3 * g + i] * d[size_t(1 + i) * n];
+    const double *h = v2 + size_t(NH) * g;
+    double v1[2] = {0, 0};
+    for (int a = 0, q = 0; a < M; ++a)
+      for (int b = a; b < M; ++b, ++q) {
+        v1[a] += h[q] * x[b];
+        if (b != a)
+          v1[b] += h[q] * x[a];
+      }
+    const double w = ws[g];
+    double *c = cX + g + size_t(n) * KC * X;
+    c[0] = 0.5 * w * v1[0];
+    if constexpr (K >= 1)
+      for (int i = 0; i < 3; ++i)
+        c[size_t(1 + i) * n] =
+            w * (2.0 * v1[1] * grad[3 * g + i] + 2.0 * vsigma[g] * d[size_t(1 + i) * n]);
+  }
+};
+
+// dV/dX C_o's per point vectors (points fixed), R[g + n (q + KC (o + no X))]:
+// the kernel response (cX) and the potential's own basis derivative (c0)
+template <int K> struct HessFockR {
+  const double *cX, *c0, *psi, *Yo;
+  int ldy, n, no, np_;
+  double *R;
+  KINT_FN void operator()(const int g, const int j) const {
+    constexpr int KC = K >= 1 ? 4 : 1;
+    const int o = j % no, X = j / no;
+    const int A = X / 3, a = X % 3;
+    auto psiq = [&](int q) { return psi[g + size_t(n) * (o + size_t(no) * (np_ * A + q))]; };
+    const double *c = cX + g + size_t(n) * KC * X;
+    const double y0 = Yo[g + size_t(ldy) * o], pa = psiq(a);
+    double r0 = 2.0 * c[0] * y0 - 2.0 * c0[g] * pa;
+    double *out = R + g + size_t(n) * KC * (o + size_t(no) * X);
+    if constexpr (K >= 1)
+      for (int d = 0; d < 3; ++d) {
+        const double cd = c[size_t(1 + d) * n], c0d = c0[size_t(1 + d) * n + g];
+        r0 += cd * Yo[g + size_t(1 + d) * n + size_t(ldy) * o] - c0d * psiq(3 + sym3(d, a));
+        out[size_t(1 + d) * n] = cd * y0 - c0d * pa;
+      }
+    out[0] = r0;
+  }
+};
+
+// The rows term's right-hand sides: B[g + n (o + no q)]: q = 0
+// sum_q c0_q Yo_q + c0_0 Yo_0, q = d c0_d Yo_0
+template <int K> struct HessRowsRHS {
+  const double *c0, *Yo;
+  int ldy, n, no;
+  double *B;
+  KINT_FN void operator()(const int g, const int o) const {
+    const double y0 = Yo[g + size_t(ldy) * o];
+    double b0 = 2.0 * c0[g] * y0;
+    if constexpr (K >= 1)
+      for (int d = 0; d < 3; ++d) {
+        b0 += c0[size_t(1 + d) * n + g] * Yo[g + size_t(1 + d) * n + size_t(ldy) * o];
+        B[g + size_t(n) * (o + size_t(no) * (1 + d))] = c0[size_t(1 + d) * n + g] * y0;
+      }
+    B[g + size_t(n) * o] = b0;
+  }
+};
+
+// Z[f + nf (o + no a)] of a segment with local parent P into Fl: -Z at the
+// function's atom, +Z at the parent
+struct HessRowsScatter {
+  const double *Z;
+  const int *fatom;
+  int nf, no, P;
+  double *Fl; // Fl[f + nf (o + no X)]
+  KINT_FN void operator()(const int f, const int j) const {
+    const int o = j % no, a = j / no;
+    const int A = fatom[f];
+    if (A == P)
+      return;
+    const double z = Z[f + size_t(nf) * j];
+    Fl[f + size_t(nf) * (o + size_t(no) * (3 * A + a))] -= z;
+    Fl[f + size_t(nf) * (o + size_t(no) * (3 * P + a))] += z;
+  }
+};
+
+// Q[(f + nf o) + nf no g] = sum_q X_q(g, f) R0_q(g, o), R0 the ground state's
+// dV C_o vectors from the unweighted coefficients, for the weights'
+// derivatives
+template <int K> struct HessWeightQ {
+  const double *X, *cu, *Yo, *ws;
+  int ldx, ldy, n, nf, no;
+  double *Q;
+  KINT_FN void operator()(const int r, const int g) const {
+    const int f = r % nf, o = r / nf;
+    double v = 0;
+    if (ws[g] != 0.0) {
+      const double y0 = Yo[g + size_t(ldy) * o];
+      double r0 = 2.0 * cu[g] * y0;
+      if constexpr (K >= 1)
+        for (int d = 0; d < 3; ++d) {
+          const double cd = cu[size_t(1 + d) * n + g];
+          r0 += cd * Yo[g + size_t(1 + d) * n + size_t(ldy) * o];
+          v += X[size_t(1 + d) * n + g + size_t(ldx) * f] * cd * y0;
+        }
+      v += X[g + size_t(ldx) * f] * r0;
+    }
+    Q[size_t(r) + size_t(nf) * no * g] = v;
+  }
+};
+
+// The Hessian's kernel terms: L = [rho^X; sigma^X; grad rho^X] and
+// R = [w (frr rho^X + frs sigma^X); w (frs rho^X + fss sigma^X);
+// 2 w vs grad rho^X], stacked rows (5 n per coordinate, n for an LDA), from
+// the projected D1; and Fb = vr rho^X + vs sigma^X for the weights' cross
+// terms.
+template <int K> struct HessKernelLR {
+  const double *D1, *ws, *grad, *vrho, *vsigma, *v2;
+  int n;
+  double *L, *Rm, *Fb;
+  KINT_FN void operator()(const int g, const int X) const {
+    constexpr int KC = K >= 1 ? 4 : 1, KL = K >= 1 ? 5 : 1, M = K + 1, NH = M * (M + 1) / 2;
+    const double *d = D1 + g + size_t(n) * KC * X;
+    const double w = ws[g];
+    const double *h = v2 + size_t(NH) * g;
+    double *l = L + g + size_t(n) * KL * X, *r = Rm + g + size_t(n) * KL * X;
+    const double r1 = d[0];
+    l[0] = r1;
+    if constexpr (K == 0) {
+      r[0] = w * h[0] * r1;
+      Fb[g + size_t(n) * X] = w != 0.0 ? vrho[g] * r1 : 0.0;
+    } else {
+      double s1 = 0;
+      for (int i = 0; i < 3; ++i)
+        s1 += 2.0 * grad[3 * g + i] * d[size_t(1 + i) * n];
+      l[n] = s1;
+      r[0] = w * (h[0] * r1 + h[1] * s1);
+      r[n] = w * (h[1] * r1 + h[2] * s1);
+      for (int i = 0; i < 3; ++i) {
+        l[size_t(2 + i) * n] = d[size_t(1 + i) * n];
+        r[size_t(2 + i) * n] = 2.0 * w * vsigma[g] * d[size_t(1 + i) * n];
+      }
+      Fb[g + size_t(n) * X] = w != 0.0 ? vrho[g] * r1 + vsigma[g] * s1 : 0.0;
+    }
+  }
+};
+
+// Function-pair terms: AD = [alpha; delta], DB = [delta; beta] per
+// coordinate (2 n no rows), alpha = w vr psi_a + 2 w vs grad.psi_.a,
+// delta = psi_a, beta = 2 w vs grad.psi_.a
+template <int K> struct HessPairs {
+  const double *psi, *ws, *grad, *vrho, *vsigma;
+  int n, no, np_;
+  double *AD, *DB;
+  KINT_FN void operator()(const int g, const int j) const {
+    const int o = j % no, X = j / no;
+    const int A = X / 3, a = X % 3;
+    auto psiq = [&](int q) { return psi[g + size_t(n) * (o + size_t(no) * (np_ * A + q))]; };
+    const double w = ws[g];
+    const double pa = psiq(a);
+    double b = 0;
+    if constexpr (K >= 1) {
+      double s = 0;
+      for (int i = 0; i < 3; ++i)
+        s += grad[3 * g + i] * psiq(3 + sym3(i, a));
+      b = 2.0 * w * vsigma[g] * s;
+    }
+    const double al = w * vrho[g] * pa + b;
+    const size_t base = size_t(2) * n * no * X, r = g + size_t(n) * o, h = size_t(n) * no;
+    AD[base + r] = al;
+    AD[base + h + r] = pa;
+    DB[base + r] = pa;
+    DB[base + h + r] = b;
+  }
+};
+
+// Both derivatives on one function: q[g + n (s + 6 A)] =
+// 2 sum_(mu on A) [w vr d_ab phi Xt + 2 w vs sum_i grad_i (d_iab phi Xt +
+// d_ab phi Xt_i)], Xt = phi D, Xt_i = d_i phi D ([q n + g + ldt f])
+template <int K> struct HessSameFn {
+  const double *X, *Xt, *ws, *grad, *vrho, *vsigma;
+  const int *afn_off, *afn;
+  int ldx, ldt, n;
+  double *q;
+  KINT_FN void operator()(const int g, const int j) const {
+    const int s = j % 6, A = j / 6;
+    constexpr int I[6] = {0, 0, 0, 1, 1, 2}, J[6] = {0, 1, 2, 1, 2, 2};
+    const int a = I[s], b = J[s];
+    const double w = ws[g];
+    double v = 0;
+    if (w != 0.0) {
+      const double wvr = w * vrho[g];
+      double gw[3] = {0, 0, 0};
+      int c3[3] = {0, 0, 0};
+      if constexpr (K >= 1)
+        for (int i = 0; i < 3; ++i) {
+          gw[i] = 2.0 * w * vsigma[g] * grad[3 * g + i];
+          c3[i] = third_comp(i, a, b);
+        }
+      const int cab = 4 + sym3(a, b);
+      for (int k = afn_off[A]; k < afn_off[A + 1]; ++k) {
+        const int f = afn[k];
+        const double *x = X + g + size_t(ldx) * f, *t = Xt + g + size_t(ldt) * f;
+        const double xab = x[size_t(cab) * n];
+        double c = wvr * xab * t[0];
+        if constexpr (K >= 1)
+          for (int i = 0; i < 3; ++i)
+            c += gw[i] * (x[size_t(c3[i]) * n] * t[0] + xab * t[size_t(1 + i) * n]);
+        v += c;
+      }
+    }
+    q[g + size_t(n) * j] = 2.0 * v;
+  }
+};
+
+} // namespace kint::detail::xc

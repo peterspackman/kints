@@ -10,6 +10,7 @@
 #include "core/env.h"
 #include "xc/kernels_xc.h"
 #include "xc/xc_eval.h"
+#include "xc/xc_impl.h"
 #include "xc/xc_vv10.h"
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,8 @@
 #include <type_traits>
 
 namespace kint {
+
+using detail::xc::evaluate_terms;
 
 namespace {
 
@@ -41,58 +44,6 @@ double shell_extent(const Shell &s, double thr) {
 
 } // namespace
 
-struct XCPlan::Impl {
-  Basis ao;
-  xc::Functional func;
-  XCOptions opts;
-  bool gga{false}, mgga{false}; // density gradients; and tau
-  int npoints{0};
-  struct Chunk {
-    int g0, np, sh0, nsh, f0, nf;
-  };
-  std::vector<Chunk> chunks;
-  int max_np{0}, max_nf{0}, max_nsh{0};
-  Kokkos::View<double *, MemSpace> pts;             // x, y, z, w per point, chunk order
-  Kokkos::View<int *, MemSpace> shell, first, fmap; // per chunk, concatenated
-  Kokkos::View<double *, MemSpace> epoint, npoint;  // w rho exc, w rho
-  // nonlocal term: total rho and sigma, the VV10 point data, and its energy
-  // per electron and potentials, per point
-  bool nl{false};
-  Kokkos::View<double *, MemSpace> nl_rho, nl_sigma, nl_q, nl_exc, nl_vrho, nl_vsigma;
-  // and for a gradient, the explicit point terms and F/2 per point
-  mutable bool nl_grad{false};
-  Kokkos::View<double *, MemSpace> nl_gpos, nl_fhalf;
-  // vxc without the potential (XCPlan::energy)
-  mutable bool energy_only{false};
-  mutable Workspace ws, gws; // gws: the gradient's, sized on first use
-  mutable Timings t;
-  mutable double electrons{0};
-  mutable bool used_factors{false};
-  std::vector<int> source; // the grid's (caller's) index of each point, chunk order
-  // closed-shell response: the ground state's orbitals, and per point (chunk
-  // order) grad rho0, vsigma and the kernel
-  Matrix r_Co;
-  XCOptions::Precision r_prec{XCOptions::Precision::FP64};
-  Kokkos::View<double *, MemSpace> r_grad, r_vsigma, r_v2;
-  mutable Workspace rws;
-
-  // workspace sized for FP64 only (no fp32 buffers)
-  bool sized_fp64{true};
-  size_t chunk_bytes(int np, int nf, int ns) const {
-    const int nq = gga ? 4 : 1, nqf = mgga ? 4 : 1;
-    const size_t pf = size_t(np) * nf;
-    size_t b = Workspace::bytes_for<double>(pf * nq) +                  // X
-               2 * Workspace::bytes_for<double>(pf * nqf * ns) +        // F, W
-               2 * Workspace::bytes_for<double>(size_t(nf) * nf * ns) + // D_loc, V_loc
-               Workspace::bytes_for<double>(size_t(np) * (3 * ns + 3 + 1 + ns + 3 + 3 * ns)) +
-               Workspace::bytes_for<double>(size_t(np) * 5 * ns); // potential coefficients
-    if (opts.precision != XCOptions::Precision::FP64)
-      b += Workspace::bytes_for<float>(pf * nqf * (1 + ns)) +
-           Workspace::bytes_for<float>(size_t(nf) * nf * ns);
-    return b + 4096;
-  }
-};
-
 XCPlan::XCPlan(const Basis &ao, const MolecularGrid &grid, const xc::Functional &f, XCOptions opts)
     : m_impl(std::make_unique<Impl>()) {
   auto &im = *m_impl;
@@ -103,6 +54,7 @@ XCPlan::XCPlan(const Basis &ao, const MolecularGrid &grid, const xc::Functional 
   im.gga = f.family() != xc::Family::LDA;
   im.mgga = f.family() == xc::Family::MGGA;
   im.npoints = grid.npoints();
+  im.grid = grid;
   if (ao.max_l() > max_l_ao)
     throw std::invalid_argument("kint::XCPlan: angular momentum beyond max_l_ao");
 
@@ -216,6 +168,9 @@ XCPlan::XCPlan(const Basis &ao, const MolecularGrid &grid, const xc::Functional 
     c.nf = nf;
     if (c.np == 0 || c.nf == 0)
       continue;
+    c.cb0 = int(im.chunk_batch.size());
+    c.ncb = int(bs.size());
+    im.chunk_batch.insert(im.chunk_batch.end(), bs.begin(), bs.end());
     im.max_np = std::max(im.max_np, c.np);
     im.max_nf = std::max(im.max_nf, c.nf);
     im.max_nsh = std::max(im.max_nsh, c.nsh);
@@ -300,13 +255,13 @@ double ordered_sum(const Kokkos::View<double *, MemSpace> &x, int n) {
 
 } // namespace
 
-namespace {
+namespace detail::xc {
 
 // The functional at n points, its family and spin picking the kernel.
-void evaluate_terms(const detail::xc::Terms &t, bool pol, xc::Family fam, int n, const double *rho,
+void evaluate_terms(const Terms &t, bool pol, kint::xc::Family fam, int n, const double *rho,
                     const double *sigma, const double *tau, double *exc, double *vrho,
                     double *vsigma, double *vtau) {
-  using xc::Family;
+  using kint::xc::Family;
   auto run = [&](auto p, auto f) {
     detail::xc::evaluate<decltype(p)::value, decltype(f)::value>(t, n, rho, sigma, tau, exc, vrho,
                                                                  vsigma, vtau);
@@ -330,7 +285,7 @@ void evaluate_terms(const detail::xc::Terms &t, bool pol, xc::Family fam, int n,
     by_family(std::false_type{});
 }
 
-} // namespace
+} // namespace detail::xc
 
 double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V) const {
   return vxc(D, V, {});
