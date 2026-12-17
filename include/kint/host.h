@@ -98,9 +98,11 @@ public:
   // (kint::COSXPlan::hessian_terms) for the no occupied columns Co (nbf x
   // no), the overlap fit's B (nbf x nbf) and Q^X C_o (QxCo, nbf x 3 natom
   // no, or null): H (3 natom x 3 natom), F (nbf x 3 no 3 natom) and the
-  // integrand e per grid point (cosx_grid's order). Device backends only.
+  // integrand e per grid point (cosx_grid's order); fp32: the integrals in
+  // fp32. Device backends only.
   void cosx_hessian_terms(const double *Co, int no, const double *B, const double *QxCo,
-                          double threshold, double omega, double *H, double *F, double *e) const;
+                          double threshold, double omega, bool fp32, double *H, double *F,
+                          double *e) const;
   // The current level's COSX grid: x, y, z, w per point (4 x npoints,
   // column-major) and each point's atom.
   void cosx_grid(double *xyzw, int *atom) const;

@@ -187,8 +187,8 @@ void JK::cosx_gradient(const std::vector<const double *> &D, double threshold, d
 }
 
 void JK::cosx_hessian_terms(const double *Co, int no, const double *B, const double *QxCo,
-                            double threshold, double omega, double *H, double *F,
-                            double *e) const {
+                            double threshold, double omega, bool fp32, double *H,
+                            double *F, double *e) const {
   auto &c = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level);
   const int n = m_impl->ao.nbf(), n3 = 3 * int(m_impl->atoms.size());
   auto up = [](const double *p, int r, int cols) {
@@ -200,7 +200,7 @@ void JK::cosx_hessian_terms(const double *Co, int no, const double *B, const dou
   };
   const kint::Matrix Cd = up(Co, n, no), Bd = up(B, n, n),
                      Qd = QxCo ? up(QxCo, n, no * n3) : kint::Matrix();
-  const auto t = c.plan->hessian_terms(Cd, Bd, Qd, m_impl->shell_atom, threshold, omega);
+  const auto t = c.plan->hessian_terms(Cd, Bd, Qd, m_impl->shell_atom, threshold, omega, fp32);
   Kokkos::deep_copy(HostMatrix(H, n3, n3), t.H);
   Kokkos::deep_copy(HostMatrix(F, n, 3 * no * n3), t.F);
   Kokkos::deep_copy(
