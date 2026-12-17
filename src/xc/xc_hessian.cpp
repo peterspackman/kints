@@ -125,9 +125,9 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
   constexpr int KC = K == 0 ? 1 : 4;     // per coordinate components of D1, R
   constexpr int NP = K == 0 ? 3 : 9;     // psi per atom
   constexpr int KL = K == 0 ? 1 : 5;     // kernel terms' rows
-  // The Hessian's products are native fp64: their factors carry the
-  // functional's kernel, whose range at low densities emulation does not
-  // keep; their outputs are small.
+  // The Hessian's kernel and weight products are native fp64: their factors
+  // carry the functional's kernel, whose range at low densities emulation
+  // does not keep; their outputs are small.
   const auto prec = device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64;
   auto gemm_p = [&](linalg::Precision pr, Op ta, Op tb, int m, int n, int k, double alpha,
                     const double *A, int lda, const double *B, int ldb, double beta, double *C,
@@ -380,7 +380,7 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
         lap(5);
         // the weights: sum_g dW_X(g) Q_g
         if (natom > 1) {
-          Kokkos::parallel_for("kint::xc::hess_weight_q", rect(n, nf * no),
+          Kokkos::parallel_for("kint::xc::hess_weight_q", rect(n, nf),
                                detail::xc::HessWeightQ<K>{Xc.data(), cu.data(), Yo.data(),
                                                           ws.data(), ldx, ldy, n, nf, no,
                                                           Q.data()});
@@ -408,7 +408,7 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
                              detail::xc::HessLocalProject{AD.data(), d_pl.data(), n, 2 * no, nA});
         Kokkos::parallel_for("kint::xc::hess_project_db", rect(n, 2 * no),
                              detail::xc::HessLocalProject{DB.data(), d_pl.data(), n, 2 * no, nA});
-        gemm64(Op::T, Op::N, n3l, n3l, 2 * n * no, 4.0, AD.data(), 2 * n * no, DB.data(), 2 * n * no,
+        gemm(Op::T, Op::N, n3l, n3l, 2 * n * no, 4.0, AD.data(), 2 * n * no, DB.data(), 2 * n * no,
              1.0, Hb.data(), n3l);
         lap(7);
         // both derivatives on one function: Xt = [phi; grad phi] D

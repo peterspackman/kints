@@ -257,26 +257,35 @@ template <int K> struct HessRows {
 
 // Q[g + n (f + nf o)] = sum_q X_q(g, f) R0_q(g, o), R0 the ground state's
 // dV C_o vectors from the unweighted coefficients, for the weights'
-// derivatives
+// derivatives; a thread per (g, f) over the orbitals
 template <int K> struct HessWeightQ {
   const double *X, *cu, *Yo, *ws;
   int ldx, ldy, n, nf, no;
   double *Q;
-  KINT_FN void operator()(const int g, const int r) const {
-    const int f = r % nf, o = r / nf;
-    double v = 0;
-    if (ws[g] != 0.0) {
-      const double y0 = Yo[g + size_t(ldy) * o];
-      double r0 = 2.0 * cu[g] * y0;
-      if constexpr (K >= 1)
-        for (int d = 0; d < 3; ++d) {
-          const double cd = cu[size_t(1 + d) * n + g];
-          r0 += cd * Yo[g + size_t(1 + d) * n + size_t(ldy) * o];
-          v += X[size_t(1 + d) * n + g + size_t(ldx) * f] * cd * y0;
-        }
-      v += X[g + size_t(ldx) * f] * r0;
+  KINT_FN void operator()(const int g, const int f) const {
+    double *q = Q + g + size_t(n) * f;
+    const size_t qs = size_t(n) * nf;
+    if (ws[g] == 0.0) {
+      for (int o = 0; o < no; ++o)
+        q[qs * o] = 0.0;
+      return;
     }
-    Q[g + size_t(n) * r] = v;
+    const double *x = X + g + size_t(ldx) * f;
+    const double x0 = x[0], c0 = 2.0 * cu[g];
+    double xc = 0, cd[3] = {0, 0, 0};
+    if constexpr (K >= 1)
+      for (int d = 0; d < 3; ++d) {
+        cd[d] = cu[size_t(1 + d) * n + g];
+        xc += x[size_t(1 + d) * n] * cd[d];
+      }
+    for (int o = 0; o < no; ++o) {
+      const double *y = Yo + g + size_t(ldy) * o;
+      double r0 = c0 * y[0];
+      if constexpr (K >= 1)
+        for (int d = 0; d < 3; ++d)
+          r0 += cd[d] * y[size_t(1 + d) * n];
+      q[qs * o] = x0 * r0 + xc * y[0];
+    }
   }
 };
 
