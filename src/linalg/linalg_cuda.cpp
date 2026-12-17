@@ -22,6 +22,18 @@ struct Handles {
   bool emulation{false};
   Handles() {
     const cudaStream_t s = ExecSpace().cuda_stream();
+    // cuBLAS takes the emulation's workspace from the stream-ordered pool,
+    // which by default hands memory back at every synchronisation, so each
+    // emulated GEMM would pay a fresh allocation: keep it instead.
+    {
+      int dev = 0;
+      cudaMemPool_t pool;
+      if (cudaGetDevice(&dev) == cudaSuccess &&
+          cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess) {
+        cuuint64_t keep = ~cuuint64_t(0);
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep);
+      }
+    }
     check(cublasCreate(&blas), "create");
     check(cublasSetStream(blas, s), "stream");
     check(cublasCreate(&blas_emul), "create");
