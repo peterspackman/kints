@@ -205,6 +205,16 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   DV dm = dv("hess_dm", size_t(nbmax) * nn), um = dv("hess_um", size_t(nbmax) * nn),
      pm = dv("hess_pm", size_t(nbmax) * nn);
   Kokkos::View<float *, MemSpace> mF("hess_maxF", size_t(nbmax) * nsh);
+  // fp32 integrals: A C_o from an fp32 C_o into an fp32 GC
+  using FV = Kokkos::View<float *, MemSpace>;
+  FV Cof("hess_Cof", fp32 ? size_t(nbf) * no : 1), GCf("hess_GCf", fp32 ? P1 * nn * no : 1);
+  if (fp32) {
+    const double *c = Co.data();
+    float *cf = Cof.data();
+    Kokkos::parallel_for(
+        "kint::cosx::hess_cof", Policy(0, size_t(nbf) * no),
+        KOKKOS_LAMBDA(const size_t i) { cf[i] = float(c[i]); });
+  }
   DV R0 = dv("hess_R0", 6 * nn * no);
   // the second derivatives' rows: about a thousand teams per class launch,
   // as far as ~512 MB of rows allow
@@ -282,7 +292,10 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
     lap(0);
 
     // A C_o at every point, then C_o^T A C_o
-    Kokkos::deep_copy(Kokkos::subview(GC, std::make_pair(size_t(0), blk * no)), 0.0);
+    if (fp32)
+      Kokkos::deep_copy(Kokkos::subview(GCf, std::make_pair(size_t(0), blk * no)), 0.0f);
+    else
+      Kokkos::deep_copy(Kokkos::subview(GC, std::make_pair(size_t(0), blk * no)), 0.0);
     {
       detail::CosxScreen sc;
       sc.maxF = mF.data();
@@ -297,7 +310,16 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
       m.slab = blk * no;
       m.nslab = 1;
       m.in_order = true;
-      im.esp_chunk(b0, nb, g0, np, Co.data(), GC.data(), sc, fp32, omega * omega, m);
+      if (fp32) {
+        im.esp_chunk(b0, nb, g0, np, Cof.data(), GCf.data(), sc, true, omega * omega, m);
+        const float *gf = GCf.data();
+        double *g = GC.data();
+        Kokkos::parallel_for(
+            "kint::cosx::hess_gcf", Policy(0, blk * no),
+            KOKKOS_LAMBDA(const size_t i) { g[i] = double(gf[i]); });
+      } else {
+        im.esp_chunk(b0, nb, g0, np, Co.data(), GC.data(), sc, false, omega * omega, m);
+      }
     }
     bmm(Op::N, Op::N, np, no, nbf, 1.0, GC.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
         MG.data(), np, (long long)onp, no);
