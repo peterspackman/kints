@@ -4,6 +4,7 @@
 // weighted potential factors W with V = X^T W.
 #include <kint/basis.h>
 #include <kint/core/spherical.h>
+#include <type_traits>
 
 namespace kint::detail::xc {
 
@@ -11,8 +12,9 @@ namespace kint::detail::xc {
 // points: X[q blk + g + ld f] for q = value, d/dx, d/dy, d/dz, then the six
 // second derivatives xx, xy, xz, yy, yz, zz, and f the chunk-local function
 // index. The XC build stacks them (blk = np,
-// ld = nq np), so [X; dX] is one nq np x nf matrix.
-template <int DERIV> struct Collocation {
+// ld = nq np), so [X; dX] is one nq np x nf matrix. T: X's type and the
+// arithmetic's, but for the displacements and exponents' arguments.
+template <int DERIV, typename T = double> struct Collocation {
   static constexpr int NQ = DERIV == 0 ? 1 : DERIV == 1 ? 4 : 10;
   Basis::Device bs;
   bool pure;
@@ -21,21 +23,19 @@ template <int DERIV> struct Collocation {
   const int *first;  // their first chunk-local function
   int ld;
   size_t blk;
-  double *X;
+  T *X;
 
   // q = 0: phi; 1-3: d/dx, d/dy, d/dz; 4-9: xx, xy, xz, yy, yz, zz
-  template <int L>
-  KINT_FN void shell_values(int g, int col, const double *dd, double R, double dR,
-                            double ddR) const {
+  template <int L> KINT_FN void shell_values(int g, int col, const T *dd, T R, T dR, T ddR) const {
     constexpr int NC = ncart(L);
-    double c[NQ][NC];
+    T c[NQ][NC];
 #pragma unroll
     for (int k = 0; k < NC; ++k) {
       const auto pw = cart_powers(L, k);
       const int e[3] = {pw.x, pw.y, pw.z};
-      double m[3][3]; // per axis: x^n, n x^(n-1), n (n-1) x^(n-2)
+      T m[3][3]; // per axis: x^n, n x^(n-1), n (n-1) x^(n-2)
       for (int d = 0; d < 3; ++d) {
-        double xn = 1, xn1 = 0, xn2 = 0;
+        T xn = 1, xn1 = 0, xn2 = 0;
         for (int i = 0; i < e[d]; ++i) {
           xn2 = xn1;
           xn1 = xn;
@@ -45,10 +45,10 @@ template <int DERIV> struct Collocation {
         m[d][1] = e[d] * xn1;
         m[d][2] = e[d] * (e[d] - 1) * xn2;
       }
-      const double P = m[0][0] * m[1][0] * m[2][0];
+      const T P = m[0][0] * m[1][0] * m[2][0];
       c[0][k] = P * R;
       if constexpr (DERIV >= 1) {
-        double Pd[3];
+        T Pd[3];
         for (int d = 0; d < 3; ++d) {
           const int e1 = (d + 1) % 3, e2 = (d + 2) % 3;
           Pd[d] = m[d][1] * m[e1][0] * m[e2][0];
@@ -59,7 +59,7 @@ template <int DERIV> struct Collocation {
           constexpr int I[6] = {0, 0, 0, 1, 1, 2}, J[6] = {0, 1, 2, 1, 2, 2};
           for (int h = 0; h < 6; ++h) {
             const int i = I[h], j = J[h];
-            double Pij;
+            T Pij;
             if (i == j) {
               const int e1 = (i + 1) % 3, e2 = (i + 2) % 3;
               Pij = m[i][2] * m[e1][0] * m[e2][0];
@@ -68,7 +68,7 @@ template <int DERIV> struct Collocation {
               Pij = m[i][1] * m[j][1] * m[o][0];
             }
             c[4 + h][k] = Pij * R + (Pd[i] * dd[j] + Pd[j] * dd[i]) * dR +
-                          P * (dd[i] * dd[j] * ddR + (i == j ? dR : 0.0));
+                          P * (dd[i] * dd[j] * ddR + (i == j ? dR : T(0)));
           }
         }
       }
@@ -76,9 +76,9 @@ template <int DERIV> struct Collocation {
     const size_t base = g + size_t(ld) * col;
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
-      double *o = X + q * blk + base;
+      T *o = X + q * blk + base;
       to_shell_functions<L>(
-          pure, [&](int k) { return c[q][k]; }, [&](int f, double v) { o[size_t(ld) * f] = v; });
+          pure, [&](int k) { return c[q][k]; }, [&](int f, T v) { o[size_t(ld) * f] = v; });
     }
   }
 
@@ -88,34 +88,44 @@ template <int DERIV> struct Collocation {
                           pts[4 * g + 2] - bs.center(s, 2)};
     const double r2 = dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2];
     // radial part R, and its first and second r-derivatives over r
-    // (d/dx R = x dR, d2/dx dy R = x y ddR + delta dR)
-    double R = 0, dR = 0, ddR = 0;
+    // (d/dx R = x dR, d2/dx dy R = x y ddR + delta dR). In float, exp runs
+    // in float with its argument's rounding corrected to first order, and
+    // the products with the coefficient and exponent stay double: rounding
+    // either to float would bias every point alike.
+    T R = 0, dR = 0, ddR = 0;
     const int p0 = bs.first_prim(s);
     for (int p = p0; p < p0 + bs.nprim(s); ++p) {
       const double a = bs.exponent(p), e = a * r2;
       if (e < 46.0) {
-        const double t = bs.coefficient(p) * Kokkos::exp(-e);
-        R += t;
-        dR -= 2.0 * a * t;
-        ddR += 4.0 * a * a * t;
+        double t;
+        if constexpr (std::is_same_v<T, float>) {
+          const float ef = float(e), de = float(e - double(ef));
+          t = bs.coefficient(p) * double(Kokkos::exp(-ef) * (1.0f - de));
+        } else {
+          t = bs.coefficient(p) * Kokkos::exp(-e);
+        }
+        R += T(t);
+        dR -= T(2.0 * a * t);
+        ddR += T(4.0 * a * a * t);
       }
     }
+    const T ddt[3] = {T(dd[0]), T(dd[1]), T(dd[2])};
     const int col = first[k];
     switch (bs.l(s)) {
     case 0:
-      shell_values<0>(g, col, dd, R, dR, ddR);
+      shell_values<0>(g, col, ddt, R, dR, ddR);
       break;
     case 1:
-      shell_values<1>(g, col, dd, R, dR, ddR);
+      shell_values<1>(g, col, ddt, R, dR, ddR);
       break;
     case 2:
-      shell_values<2>(g, col, dd, R, dR, ddR);
+      shell_values<2>(g, col, ddt, R, dR, ddR);
       break;
     case 3:
-      shell_values<3>(g, col, dd, R, dR, ddR);
+      shell_values<3>(g, col, ddt, R, dR, ddR);
       break;
     case 4:
-      shell_values<4>(g, col, dd, R, dR, ddR);
+      shell_values<4>(g, col, ddt, R, dR, ddR);
       break;
     default:
       break;
@@ -164,10 +174,11 @@ struct DensityOut {
 // F[q np + g + ldf f]):
 //   rho_s = sum_f X_f F_f,  grad rho_s = 2 sum_f dX_f F_f,
 //   tau_s = 1/2 sum_f dX_f . (dX D_s)_f
-// with X stacked as in Collocation: X[q np + g + ldx f].
-template <int K> struct Density {
+// with X stacked as in Collocation: X[q np + g + ldx f]. T: X's and F's
+// type (sums in double).
+template <int K, typename T = double> struct Density {
   static constexpr int NV = K == 0 ? 1 : K == 1 ? 4 : 5; // rho, grad / 2, 2 tau
-  const double *X, *F;
+  const T *X, *F;
   int ldx, ldf, nf;
   DensityOut out;
 
@@ -175,19 +186,19 @@ template <int K> struct Density {
   KINT_FN void partial(int g, int f0, int step, double (&acc)[2][NV]) const {
     const int np = out.np;
     for (int s = 0; s < out.ns; ++s) {
-      const double *Fs = F + size_t(ldf) * nf * s;
+      const T *Fs = F + size_t(ldf) * nf * s;
       double a[NV] = {};
       for (int f = f0; f < nf; f += step) {
-        const double *x = X + g + size_t(ldx) * f;
-        const double *fv = Fs + g + size_t(ldf) * f;
+        const T *x = X + g + size_t(ldx) * f;
+        const T *fv = Fs + g + size_t(ldf) * f;
         const double v = fv[0];
-        a[0] += x[0] * v;
+        a[0] += double(x[0]) * v;
         if constexpr (K >= 1)
           for (int d = 0; d < 3; ++d)
-            a[1 + d] += x[(1 + d) * np] * v;
+            a[1 + d] += double(x[(1 + d) * np]) * v;
         if constexpr (K == 2)
           for (int d = 0; d < 3; ++d)
-            a[4] += x[(1 + d) * np] * fv[(1 + d) * np];
+            a[4] += double(x[(1 + d) * np]) * double(fv[(1 + d) * np]);
       }
       for (int v = 0; v < NV; ++v)
         acc[s][v] = a[v];
@@ -205,9 +216,9 @@ template <int K> struct Density {
 // ldy k], spin s owning the columns [k0_s, k1_s)):
 //   rho_s = sum_k Y_k^2,  grad rho_s = 2 sum_k Y_k dY_k,
 //   tau_s = 1/2 sum_k |dY_k|^2
-template <int K> struct DensityFactored {
+template <int K, typename T = double> struct DensityFactored {
   static constexpr int NV = K == 0 ? 1 : K == 1 ? 4 : 5;
-  const double *Y;
+  const T *Y;
   int ldy, k1a, R; // spin a: [0, k1a), spin b: [k1a, R)
   DensityOut out;
 
@@ -217,15 +228,17 @@ template <int K> struct DensityFactored {
       const int kb = s == 0 ? 0 : k1a, ke = s == 0 ? (out.ns == 1 ? R : k1a) : R;
       double a[NV] = {};
       for (int k = kb + j0; k < ke; k += step) {
-        const double *y = Y + g + size_t(ldy) * k;
+        const T *y = Y + g + size_t(ldy) * k;
         const double v = y[0];
         a[0] += v * v;
         if constexpr (K >= 1)
           for (int d = 0; d < 3; ++d)
-            a[1 + d] += y[(1 + d) * np] * v;
+            a[1 + d] += double(y[(1 + d) * np]) * v;
         if constexpr (K == 2)
-          for (int d = 0; d < 3; ++d)
-            a[4] += y[(1 + d) * np] * y[(1 + d) * np];
+          for (int d = 0; d < 3; ++d) {
+            const double t = y[(1 + d) * np];
+            a[4] += t * t;
+          }
       }
       for (int v = 0; v < NV; ++v)
         acc[s][v] = a[v];
@@ -275,15 +288,17 @@ template <typename Dk> struct DensityTeams {
 // 2 vsigma grad rho), so V_s = X^T W_s + (X^T W_s)^T. For a meta-GGA, W_s is
 // stacked like X with W_s[d np + g + ldw f] = w_g vtau_s / 4 d_d X_f (d = 1,
 // 2, 3), so that V_s = [X; dX]^T W_s + transpose carries
-// w vtau_s / 2 dX_m . dX_n. X stacked as in Collocation. T: W's arithmetic.
-template <int K, typename T> struct Potential {
-  const double *X, *pts, *vrho, *vsigma, *grad, *vtau;
+// w vtau_s / 2 dX_m . dX_n. X stacked as in Collocation. T: W's type, TX:
+// X's.
+template <int K, typename T, typename TX = double> struct Potential {
+  const TX *X;
+  const double *pts, *vrho, *vsigma, *grad, *vtau;
   int ldx, np, nf, ns, ldw;
   T *W;
 
   KINT_FN void operator()(const int g, const int f) const {
     const double w = pts[4 * g + 3];
-    const double *xp = X + g + size_t(ldx) * f;
+    const TX *xp = X + g + size_t(ldx) * f;
     const double x = xp[0];
     double dx[3] = {0, 0, 0};
     if constexpr (K >= 1)

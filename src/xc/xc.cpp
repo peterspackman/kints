@@ -385,6 +385,26 @@ void add_nonlocal(const double *ne, const double *nvr, const double *nvs, int np
 namespace {
 
 // Whether L L^T reproduces D to rounding: max |D - L L^T| <= 1e-10 max |D|
+// D_loc[i + nf j] = D_s(fm[i], fm[j]) (spin s at column block s), or with
+// ra >= 0 the factors' rows L_loc[i + nf k] = L_a(fm[i], k) for k < ra, else
+// L_b(fm[i], k - ra); in T.
+template <typename T> struct Gather {
+  Matrix L0, L1, D0, D1;
+  const int *fm;
+  int nf, ra;
+  bool pol;
+  T *dl;
+  KINT_FN void operator()(const int i, const int j) const {
+    if (ra >= 0) {
+      dl[i + size_t(nf) * j] = T(j < ra ? L0(fm[i], j) : L1(fm[i], j - ra));
+    } else {
+      dl[i + size_t(nf) * j] = T(D0(fm[i], fm[j]));
+      if (pol)
+        dl[i + size_t(nf) * (j + nf)] = T(D1(fm[i], fm[j]));
+    }
+  }
+};
+
 bool factor_matches(const Matrix &D, const Matrix &L, linalg::Precision prec) {
   const int n = int(D.extent(0)), r = int(L.extent(1));
   if (L.extent(0) != size_t(n))
@@ -443,8 +463,8 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
   // [ra, R) spin b
   const bool always = im.opts.factors == XCOptions::Factors::Always;
   // emulated fp64 runs the skinny factored product slowly, which only a
-  // meta-GGA's four-fold [X; dX] D product outweighs
-  bool factored = int(L.size()) == ns && (always || !device_fp64_weak || mgga);
+  // meta-GGA's four-fold [X; dX] D product outweighs; fp32 runs it at speed
+  bool factored = int(L.size()) == ns && (always || !device_fp64_weak || mgga || fp32_density);
   for (int s = 0; factored && s < ns; ++s)
     factored = factor_matches(D[s], L[s], prec);
   im.used_factors = false;
@@ -482,9 +502,10 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
       // when Always
       const bool use_l = factored && nq * R < nqf * ns * nf;
       im.used_factors |= use_l;
+      // X, F and D_loc are float in FP32 (no conversions, in the first half
+      // of their buffers), else double; typed(f) calls f with that type
       auto X = im.ws.take<double>(pf * nq);
-      auto F = im.ws.take<double>(pf * nqf * ns); // F, or Y = [X; dX] L
-      auto W = im.ws.take<double>(pf * nqf * ns);
+      auto F = im.ws.take<double>(pf * nqf * ns);         // F, or Y = [X; dX] L
       auto Dl = im.ws.take<double>(size_t(nf) * nf * ns); // D_loc, or L_loc
       auto Vl = im.ws.take<double>(size_t(nf) * nf * ns);
       auto rho = im.ws.take<double>(size_t(np) * ns);
@@ -498,31 +519,23 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
       const double *cp = ptsd + 4 * size_t(c.g0);
       const int *fm = fmapd + c.f0;
 
+      auto typed = [&](auto f) {
+        if (fp32_density)
+          f(float{});
+        else
+          f(double{});
+      };
+      auto as = [](auto tag, auto &buf) { return reinterpret_cast<decltype(tag) *>(buf.data()); };
       // D_loc, or L_loc = the factors' rows of the chunk's functions
-      {
-        double *dl = Dl.data();
-        if (use_l) {
-          Kokkos::parallel_for(
-              "kint::xc::gather",
-              Kokkos::MDRangePolicy<ExecSpace,
-                                    Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
-                  {0, 0}, {nf, R}),
-              KOKKOS_LAMBDA(const int i, const int k) {
-                dl[i + size_t(nf) * k] = k < ra ? L0(fm[i], k) : L1(fm[i], k - ra);
-              });
-        } else {
-          Kokkos::parallel_for(
-              "kint::xc::gather",
-              Kokkos::MDRangePolicy<ExecSpace,
-                                    Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
-                  {0, 0}, {nf, nf}),
-              KOKKOS_LAMBDA(const int i, const int j) {
-                dl[i + size_t(nf) * j] = D0(fm[i], fm[j]);
-                if (pol)
-                  dl[i + size_t(nf) * (j + nf)] = D1(fm[i], fm[j]);
-              });
-        }
-      }
+      typed([&](auto t) {
+        using T = decltype(t);
+        Kokkos::parallel_for(
+            "kint::xc::gather",
+            Kokkos::MDRangePolicy<ExecSpace,
+                                  Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
+                {0, 0}, {nf, use_l ? R : nf}),
+            Gather<T>{L0, L1, D0, D1, fm, nf, use_l ? ra : -1, pol, as(t, Dl)});
+      });
       lap(im.t.gather);
       // [X; dX], stacked: X[q np + g + ldx f]
       {
@@ -534,42 +547,30 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
                   {0, 0}, {np, c.nsh}),
               k);
         };
-        if (gga)
-          launch(detail::xc::Collocation<1>{bs, pure, cp, im.shell.data() + c.sh0,
-                                            im.first.data() + c.sh0, ldx, size_t(np), X.data()});
-        else
-          launch(detail::xc::Collocation<0>{bs, pure, cp, im.shell.data() + c.sh0,
-                                            im.first.data() + c.sh0, ldx, size_t(np), X.data()});
+        typed([&](auto t) {
+          using T = decltype(t);
+          if (gga)
+            launch(detail::xc::Collocation<1, T>{bs, pure, cp, im.shell.data() + c.sh0,
+                                                 im.first.data() + c.sh0, ldx, size_t(np),
+                                                 as(t, X)});
+          else
+            launch(detail::xc::Collocation<0, T>{bs, pure, cp, im.shell.data() + c.sh0,
+                                                 im.first.data() + c.sh0, ldx, size_t(np),
+                                                 as(t, X)});
+        });
       }
       lap(im.t.collocation);
       // densities
-      if (use_l)
-        linalg::gemm(linalg::Op::N, linalg::Op::N, ldx, R, nf, 1.0, X.data(), ldx, Dl.data(), nf,
-                     0.0, F.data(), ldx, prec);
-      else if (fp32_density) {
-        // in the potential's fp32 buffers, free until it runs
-        Workspace::Frame f32(im.ws);
-        auto Xf = im.ws.take<float>(pf * nqf);
-        auto Df = im.ws.take<float>(size_t(nf) * nf * ns);
-        auto Ff = im.ws.take<float>(pf * nqf * ns);
-        const double *x = X.data(), *d = Dl.data();
-        float *xf = Xf.data(), *df = Df.data();
-        Kokkos::parallel_for(
-            "kint::xc::to_float", Range<>(0, pf * nqf),
-            KOKKOS_LAMBDA(const size_t i) { xf[i] = float(x[i % ldf + size_t(ldx) * (i / ldf)]); });
-        Kokkos::parallel_for(
-            "kint::xc::to_float", Range<>(0, size_t(nf) * nf * ns),
-            KOKKOS_LAMBDA(const size_t i) { df[i] = float(d[i]); });
-        linalg::gemm(linalg::Op::N, linalg::Op::N, ldf, nf * ns, nf, 1.0f, xf, ldf, df, nf, 0.0f,
-                     Ff.data(), ldf);
-        const float *ff = Ff.data();
-        double *fd = F.data();
-        Kokkos::parallel_for(
-            "kint::xc::to_double", Range<>(0, pf * nqf * ns),
-            KOKKOS_LAMBDA(const size_t i) { fd[i] = double(ff[i]); });
-      } else
-        linalg::gemm(linalg::Op::N, linalg::Op::N, ldf, nf * ns, nf, 1.0, X.data(), ldx, Dl.data(),
-                     nf, 0.0, F.data(), ldf, prec);
+      typed([&](auto t) {
+        using T = decltype(t);
+        const int m = use_l ? ldx : ldf, n = use_l ? R : nf * ns;
+        if constexpr (std::is_same_v<T, float>)
+          linalg::gemm(linalg::Op::N, linalg::Op::N, m, n, nf, 1.0f, as(t, X), ldx, as(t, Dl), nf,
+                       0.0f, as(t, F), m);
+        else
+          linalg::gemm(linalg::Op::N, linalg::Op::N, m, n, nf, 1.0, X.data(), ldx, Dl.data(), nf,
+                       0.0, F.data(), m, prec);
+      });
       lap(im.t.products);
       {
         const detail::xc::DensityOut out{np, ns, rho.data(), sigma.data(), grad.data(), tau.data()};
@@ -585,21 +586,25 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
             Kokkos::parallel_for("kint::xc::density", Range<>(0, np), d);
           }
         };
-        if (use_l) {
-          if (mgga)
-            launch(detail::xc::DensityFactored<2>{F.data(), ldx, ra, R, out});
-          else if (gga)
-            launch(detail::xc::DensityFactored<1>{F.data(), ldx, ra, R, out});
-          else
-            launch(detail::xc::DensityFactored<0>{F.data(), ldx, ra, R, out});
-        } else {
-          if (mgga)
-            launch(detail::xc::Density<2>{X.data(), F.data(), ldx, ldf, nf, out});
-          else if (gga)
-            launch(detail::xc::Density<1>{X.data(), F.data(), ldx, ldf, nf, out});
-          else
-            launch(detail::xc::Density<0>{X.data(), F.data(), ldx, ldf, nf, out});
-        }
+        typed([&](auto t) {
+          using T = decltype(t);
+          const T *x = as(t, X), *y = as(t, F);
+          if (use_l) {
+            if (mgga)
+              launch(detail::xc::DensityFactored<2, T>{y, ldx, ra, R, out});
+            else if (gga)
+              launch(detail::xc::DensityFactored<1, T>{y, ldx, ra, R, out});
+            else
+              launch(detail::xc::DensityFactored<0, T>{y, ldx, ra, R, out});
+          } else {
+            if (mgga)
+              launch(detail::xc::Density<2, T>{x, y, ldx, ldf, nf, out});
+            else if (gga)
+              launch(detail::xc::Density<1, T>{x, y, ldx, ldf, nf, out});
+            else
+              launch(detail::xc::Density<0, T>{x, y, ldx, ldf, nf, out});
+          }
+        });
       }
       lap(im.t.density);
       if (stage == 0) {
@@ -644,30 +649,43 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
               {0, 0}, {np, nf});
       // V_s = [X; dX]^T W_s over W's ldf rows (X's first ldf rows)
       auto potential = [&](auto *w) {
-        using T = std::remove_pointer_t<decltype(w)>;
-        auto run = [&](auto k) {
-          Kokkos::parallel_for("kint::xc::potential", policy2,
-                               detail::xc::Potential<decltype(k)::value, T>{
-                                   X.data(), cp, vrho.data(), vsigma.data(), grad.data(),
-                                   vtau.data(), ldx, np, nf, ns, ldf, w});
-        };
-        if (mgga)
-          run(std::integral_constant<int, 2>{});
-        else if (gga)
-          run(std::integral_constant<int, 1>{});
-        else
-          run(std::integral_constant<int, 0>{});
+        using TW = std::remove_pointer_t<decltype(w)>;
+        typed([&](auto t) {
+          using T = decltype(t);
+          auto run = [&](auto k) {
+            Kokkos::parallel_for("kint::xc::potential", policy2,
+                                 detail::xc::Potential<decltype(k)::value, TW, T>{
+                                     as(t, X), cp, vrho.data(), vsigma.data(), grad.data(),
+                                     vtau.data(), ldx, np, nf, ns, ldf, w});
+          };
+          if (mgga)
+            run(std::integral_constant<int, 2>{});
+          else if (gga)
+            run(std::integral_constant<int, 1>{});
+          else
+            run(std::integral_constant<int, 0>{});
+        });
       };
       if (mixed) {
         auto Wf = im.ws.take<float>(pf * nqf * ns);
-        auto Xf = im.ws.take<float>(pf * nqf);
         auto Vf = im.ws.take<float>(size_t(nf) * nf * ns);
         potential(Wf.data());
-        const double *x = X.data();
-        float *xf = Xf.data();
-        Kokkos::parallel_for(
-            "kint::xc::to_float", Range<>(0, pf * nqf),
-            KOKKOS_LAMBDA(const size_t i) { xf[i] = float(x[i % ldf + size_t(ldx) * (i / ldf)]); });
+        // X's first ldf rows in fp32, contiguous
+        const float *xf = nullptr;
+        int ldxf = ldx;
+        if (fp32_density) {
+          xf = reinterpret_cast<const float *>(X.data());
+        } else {
+          auto Xf = im.ws.take<float>(pf * nqf);
+          const double *x = X.data();
+          float *xo = Xf.data();
+          Kokkos::parallel_for(
+              "kint::xc::to_float", Range<>(0, pf * nqf), KOKKOS_LAMBDA(const size_t i) {
+                xo[i] = float(x[i % ldf + size_t(ldx) * (i / ldf)]);
+              });
+          xf = Xf.data();
+          ldxf = ldf;
+        }
         lap(im.t.potential);
         // fp32 products over blocks of points, the blocks summed in fp64 (how
         // far a BLAS accumulates in fp32 is its own choice)
@@ -676,7 +694,7 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
         double *vl = Vl.data();
         for (int k0 = 0; k0 < ldf; k0 += kb) {
           const int kn = std::min(kb, ldf - k0);
-          linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * ns, kn, 1.0f, Xf.data() + k0, ldf,
+          linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * ns, kn, 1.0f, xf + k0, ldxf,
                        Wf.data() + k0, ldf, 0.0f, Vf.data(), nf);
           const bool first = k0 == 0;
           Kokkos::parallel_for(
@@ -684,6 +702,7 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
               KOKKOS_LAMBDA(const size_t i) { vl[i] = (first ? 0.0 : vl[i]) + double(vf[i]); });
         }
       } else {
+        auto W = im.ws.take<double>(pf * nqf * ns);
         potential(W.data());
         lap(im.t.potential);
         if constexpr (device_build) {

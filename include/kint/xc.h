@@ -122,7 +122,8 @@ struct XCOptions {
   // Densities given with factors D = L L^T (XCPlan::vxc): Auto forms them
   // from Y = [phi; grad phi] L in the chunks where that is fewer flops than
   // F = phi D (for a meta-GGA, [phi; grad phi] D), except for an LDA or GGA
-  // where fp64 GEMMs are emulated (skinny products emulate poorly: the
+  // where fp64 GEMMs are emulated and the precision is not FP32 (skinny
+  // products emulate poorly: the
   // factored GEMM is nq np x r x nf with r the occupied orbitals); Always
   // does so in every chunk where Y fits F's workspace.
   enum class Factors { Auto, Always } factors{Factors::Auto};
