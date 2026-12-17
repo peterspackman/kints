@@ -475,7 +475,7 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
                                          {},       {},        becke_tab.data(), natom, b0};
       Kokkos::parallel_for(
           "kint::cosx::hess_becke",
-          Team(nb, 128).set_scratch_size(
+          Team(nb, detail::BeckeDerivKernel::team_size(natom)).set_scratch_size(
               0, Kokkos::PerTeam(detail::BeckeDerivKernel::scratch_bytes(natom))),
           detail::BeckeDerivKernel{bk, dW.data(), g0, np});
     }
@@ -782,7 +782,7 @@ Matrix COSXPlan::overlap_derivatives(const Matrix &Y, const std::vector<int> &sh
                                          {},       {},        becke_tab.data(), natom, b0};
       Kokkos::parallel_for(
           "kint::cosx::sx_becke",
-          Team(nb, 128).set_scratch_size(
+          Team(nb, detail::BeckeDerivKernel::team_size(natom)).set_scratch_size(
               0, Kokkos::PerTeam(detail::BeckeDerivKernel::scratch_bytes(natom))),
           detail::BeckeDerivKernel{bk, dW.data(), g0, np});
     }

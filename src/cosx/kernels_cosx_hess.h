@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 // The COSX exchange Hessian's grid kernels other than the integrals
 // (cosx_hess_dev_impl.h): collocation to second derivatives, per-point
 // products, the projection that moves the points with their atoms, and
@@ -330,6 +331,8 @@ struct BeckeDerivKernel {
   const int *blist{nullptr}, *bdst{nullptr};
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
   static size_t scratch_bytes(int natom) { return BeckeGradKernel<double>::scratch_bytes(natom); }
+  // threads per team: the atoms, in warps, at most 128
+  static int team_size(int natom) { return std::clamp((natom + 31) / 32 * 32, 32, 128); }
   KINT_FN void operator()(const Team &team) const {
     const int natom = bk.natom;
     const int b = blist ? blist[team.league_rank()] : bk.b0 + team.league_rank();
@@ -411,6 +414,71 @@ struct BeckeDerivKernel {
         for (int k = 0; k < 3; ++k)
           dW[(3 * A + k) * size_t(np) + g] += tA[k];
     }
+  }
+};
+
+// BeckeDerivKernel with a thread per point, for many points at once: points
+// x, y, z, w (stride 4) on atoms patom[g], dW[(3 Y + k) np + g]; scr: 6 natom
+// doubles per point.
+struct BeckeDerivPointKernel {
+  BeckeGradKernel<double> bk;
+  const double *pts;
+  const int *patom;
+  int np;
+  double *dW, *scr;
+  KINT_FN void operator()(const int g) const {
+    const int natom = bk.natom, A = patom[g];
+    double *dist = scr + size_t(6) * natom * g, *u = dist + 2 * natom, *Z = u + 3 * natom;
+    const double *p = pts + 4 * size_t(g);
+    const double ev = p[3];
+    for (int C = 0; C < natom; ++C) {
+      double d[3];
+      for (int k = 0; k < 3; ++k)
+        d[k] = p[k] - bk.atoms(C, k);
+      const double dc = Kokkos::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+      dist[C] = dc;
+      dist[natom + C] = 0.0;
+      for (int k = 0; k < 3; ++k)
+        u[3 * C + k] = dc > 0 ? d[k] / dc : 0.0;
+    }
+    double zo = 0;
+    for (int C = 0; C < natom; ++C) {
+      double pr = 1;
+      for (int D = 0; D < natom; ++D)
+        if (D != C) {
+          double sv, ds;
+          bk.cell(dist, C, D, sv, ds);
+          pr *= sv;
+        }
+      Z[C] = pr;
+      if (C != A)
+        zo += pr;
+    }
+    const double zs = zo + Z[A];
+    const bool live = Z[A] > 0 && zs > 0 && ev != 0.0;
+    double tA[3] = {0, 0, 0};
+    for (int Y = 0; Y < natom; ++Y) {
+      double t[3] = {0, 0, 0};
+      if (live)
+        for (int X = 0; X < natom; ++X) {
+          const double c1 = bk.coef(dist, Z, zs, zo, A, ev, Y, X);
+          const double c2 = bk.coef(dist, Z, zs, zo, A, ev, X, Y);
+          if (c1 == 0.0 && c2 == 0.0)
+            continue;
+          const double *pt = bk.pair(Y, X);
+          const double ir = pt[0], m = bk.ddiff(dist, Y, X) * ir, cr = (c2 - c1) * ir;
+          for (int k = 0; k < 3; ++k)
+            t[k] += cr * (u[3 * Y + k] + m * pt[2 + k]);
+          // the point itself, moving with its atom: the (Y, X) term
+          const double cp = c1 * ir;
+          for (int k = 0; k < 3; ++k)
+            tA[k] += cp * (u[3 * Y + k] - u[3 * X + k]);
+        }
+      for (int k = 0; k < 3; ++k)
+        dW[(3 * Y + k) * size_t(np) + g] = t[k];
+    }
+    for (int k = 0; k < 3; ++k)
+      dW[(3 * A + k) * size_t(np) + g] += tA[k];
   }
 };
 

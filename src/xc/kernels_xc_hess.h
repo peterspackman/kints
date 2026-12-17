@@ -219,32 +219,50 @@ template <int K> struct HessRowsRHS {
   }
 };
 
-// Z[f + nf (o + no a)] of a segment with local parent P into Fl: -Z at the
-// function's atom, +Z at the parent
-struct HessRowsScatter {
-  const double *Z;
-  const int *fatom;
-  int nf, no, P;
+// The rows of each function's atom, per parent segment: Z_a = sum_g
+// [d_a phi B_0 + sum_d d_da phi B_d] over the segment's points, -Z_a at the
+// function's atom and +Z_a at the parent (local); a thread per (o, f).
+template <int K> struct HessRows {
+  const double *X, *B;
+  const int *fatom, *seg_off, *seg_pl;
+  int ldx, n, nf, no, nseg;
   double *Fl; // Fl[f + nf (o + no X)]
-  KINT_FN void operator()(const int f, const int j) const {
-    const int o = j % no, a = j / no;
+  KINT_FN void operator()(const int o, const int f) const {
     const int A = fatom[f];
-    if (A == P)
-      return;
-    const double z = Z[f + size_t(nf) * j];
-    Fl[f + size_t(nf) * (o + size_t(no) * (3 * A + a))] -= z;
-    Fl[f + size_t(nf) * (o + size_t(no) * (3 * P + a))] += z;
+    const double *x = X + size_t(ldx) * f;
+    const double *b0 = B + size_t(n) * o;
+    for (int s = 0; s < nseg; ++s) {
+      const int P = seg_pl[s];
+      if (P == A)
+        continue;
+      double z[3] = {0, 0, 0};
+      for (int g = seg_off[s]; g < seg_off[s + 1]; ++g) {
+        const double bq0 = b0[g];
+        for (int a = 0; a < 3; ++a)
+          z[a] += x[size_t(1 + a) * n + g] * bq0;
+        if constexpr (K >= 1)
+          for (int d = 0; d < 3; ++d) {
+            const double bd = b0[size_t(n) * no * (1 + d) + g];
+            for (int a = 0; a < 3; ++a)
+              z[a] += x[size_t(4 + sym3(d, a)) * n + g] * bd;
+          }
+      }
+      for (int a = 0; a < 3; ++a) {
+        Fl[f + size_t(nf) * (o + size_t(no) * (3 * A + a))] -= z[a];
+        Fl[f + size_t(nf) * (o + size_t(no) * (3 * P + a))] += z[a];
+      }
+    }
   }
 };
 
-// Q[(f + nf o) + nf no g] = sum_q X_q(g, f) R0_q(g, o), R0 the ground state's
+// Q[g + n (f + nf o)] = sum_q X_q(g, f) R0_q(g, o), R0 the ground state's
 // dV C_o vectors from the unweighted coefficients, for the weights'
 // derivatives
 template <int K> struct HessWeightQ {
   const double *X, *cu, *Yo, *ws;
   int ldx, ldy, n, nf, no;
   double *Q;
-  KINT_FN void operator()(const int r, const int g) const {
+  KINT_FN void operator()(const int g, const int r) const {
     const int f = r % nf, o = r / nf;
     double v = 0;
     if (ws[g] != 0.0) {
@@ -258,7 +276,7 @@ template <int K> struct HessWeightQ {
         }
       v += X[g + size_t(ldx) * f] * r0;
     }
-    Q[size_t(r) + size_t(nf) * no * g] = v;
+    Q[g + size_t(n) * r] = v;
   }
 };
 
