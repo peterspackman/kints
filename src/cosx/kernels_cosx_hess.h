@@ -321,28 +321,24 @@ struct SegmentSumKernel {
 
 // The partition weights' first derivatives at each point of a chunk batch,
 // the point moving with its atom: dW[c][g] (BeckeGradKernel with the energy
-// density the weight, per point instead of summed). A team per batch: b0 +
-// its rank, its points at g = point - g0; or with blist, batch blist[rank],
-// its points from bdst[rank].
+// density the weight, per point instead of summed). A team per batch.
 struct BeckeDerivKernel {
   BeckeGradKernel<double> bk;
   double *dW;
   int g0, np;
-  const int *blist{nullptr}, *bdst{nullptr};
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
   static size_t scratch_bytes(int natom) { return BeckeGradKernel<double>::scratch_bytes(natom); }
   // threads per team: the atoms, in warps, at most 128
   static int team_size(int natom) { return std::clamp((natom + 31) / 32 * 32, 32, 128); }
   KINT_FN void operator()(const Team &team) const {
     const int natom = bk.natom;
-    const int b = blist ? blist[team.league_rank()] : bk.b0 + team.league_rank();
-    const int off = blist ? bdst[team.league_rank()] - bk.bo(b) : -g0;
+    const int b = bk.b0 + team.league_rank();
     const int tid = team.team_rank(), nt = team.team_size();
     const int A = bk.batch_atom(b);
     typename BeckeGradKernel<double>::Scratch sm(team.team_scratch(0), 6 * size_t(natom) + 2);
     double *dist = sm.data(), *u = dist + 2 * natom, *Z = u + 3 * natom, *Zs = Z + natom;
     for (int gp = bk.bo(b); gp < bk.bo(b + 1); ++gp) {
-      const int g = gp + off;
+      const int g = gp - g0;
       const double ev = bk.pts(gp, 3);
       team.team_barrier();
       for (int C = tid; C < natom; C += nt) {
