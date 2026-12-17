@@ -1,23 +1,102 @@
 #pragma once
 #include "core/env.h"
 
-// Kernels of XCPlan::hessian_terms (restricted, LDA K = 0, GGA K = 1 or
-// meta-GGA K = 2), on
-// a block of n points of one chunk with its nf functions, its local atoms
-// (those of its functions and the points' parents) and their coordinates
-// X = 3 A + a. Collocation X[q n + g + ldx f] (Collocation<DERIV>'s stacked
-// layout), Yo = X C_o [q n + g + ldy o] for q < NY (1 or 4); per coordinate
-// arrays are arr[g + n (k + K X)] for K components k per point.
+// Kernels of XCPlan::hessian_terms (LDA K = 0, GGA K = 1 or meta-GGA K = 2;
+// restricted, or POL: unrestricted LDA and GGA), on a block of n points of
+// one chunk with its nf functions, its local atoms (those of its functions
+// and the points' parents) and their coordinates X = 3 A + a. Collocation
+// X[q n + g + ldx f] (Collocation<DERIV>'s stacked layout), Yo = X C_o
+// [q n + g + ldy o] for q < NY (1 or 4); per coordinate arrays are
+// arr[g + n (k + K X)] for K components k per point.
+//
+// Unrestricted, C_o holds the alpha orbitals' columns then the beta ones'
+// (orbital o of spin o >= na), each spin's density P^s = C^s C^s^T; every
+// term is the restricted one per spin with P^s in place of P = 2 C_o C_o^T,
+// (v_rho^s, V^s = 2 vs_ss grad rho^s + vs_ab grad rho^s') in place of
+// (v_rho, 2 vs grad rho), and the spin kernel over (rho_a, rho_b, sigma_aa,
+// sigma_ab, sigma_bb). Per point quantities: rho[NS g + s],
+// grad[3 (NS g + s) + d], sigma and vsigma [NG g + c], vrho[NS g + s].
 namespace kint::detail::xc {
 
 // Per point components: KD of the density's first derivatives D1 and their
 // response coefficients (rho, grad rho, tau); KC of the potential's
 // coefficients c0, cu (vr, grad, tau); KR of R and the rows' B ([phi; grad
 // phi] rows); KL of the kernel terms; KP of the pair terms' rows.
-template <int K> struct HessShape {
+// Unrestricted, D1, cX, c0 and cu carry the components per spin (k + KD s),
+// and the kernel terms MU rows of the density variables then 3 per spin.
+template <int K, bool POL = false> struct HessShape {
+  static_assert(!POL || K < 2, "unrestricted meta-GGAs");
+  static constexpr int NS = POL ? 2 : 1, NG = POL ? 3 : 1;
   static constexpr int KD = K == 0 ? 1 : K == 1 ? 4 : 5, KC = KD, KR = K == 0 ? 1 : 4,
-                       KL = K == 0 ? 1 : K == 1 ? 5 : 6, KP = K == 2 ? 4 : 1;
+                       KP = K == 2 ? 4 : 1;
+  // the kernel's variables: (rho, sigma, tau) or (rho_s, sigma_c)
+  static constexpr int MU = POL ? (K == 0 ? 2 : 5) : K + 1;
+  static constexpr int KL = K == 0 ? MU : MU + 3 * NS;
+  static constexpr int NH = MU * (MU + 1) / 2;
+  // the occupation factor of P = occ C C^T
+  static constexpr double occ = POL ? 1.0 : 2.0;
 };
+
+// spin of orbital o
+template <bool POL> KINT_FN int spin_of(int o, int na) { return POL && o >= na ? 1 : 0; }
+
+// V^s_d = 2 vs_ss grad_s + vs_ab grad_s' (restricted 2 vs grad)
+template <bool POL>
+KINT_FN double spin_V(const double *grad, const double *vsigma, int g, int s, int d) {
+  if constexpr (POL) {
+    const double *gr = grad + 6 * size_t(g);
+    return 2.0 * vsigma[3 * size_t(g) + 2 * s] * gr[3 * s + d] +
+           vsigma[3 * size_t(g) + 1] * gr[3 * (1 - s) + d];
+  } else {
+    return 2.0 * vsigma[g] * grad[3 * size_t(g) + d];
+  }
+}
+
+// The density variables' first derivatives u from D1 (d: D1 at point g,
+// stride n, spin s at k + KD s): restricted (rho, sigma, tau), unrestricted
+// (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb)
+template <int K, bool POL>
+KINT_FN void density_vars(const double *d, int n, const double *gr, double *u) {
+  constexpr int KD = HessShape<K, POL>::KD;
+  if constexpr (!POL) {
+    u[0] = d[0];
+    if constexpr (K >= 1) {
+      double s1 = 0;
+      for (int i = 0; i < 3; ++i)
+        s1 += 2.0 * gr[i] * d[size_t(1 + i) * n];
+      u[1] = s1;
+    }
+    if constexpr (K == 2)
+      u[2] = d[size_t(4) * n];
+  } else {
+    u[0] = d[0];
+    u[1] = d[size_t(KD) * n];
+    if constexpr (K >= 1) {
+      double aa = 0, ab = 0, bb = 0;
+      for (int i = 0; i < 3; ++i) {
+        const double ga = d[size_t(1 + i) * n], gb = d[size_t(KD + 1 + i) * n];
+        aa += 2.0 * gr[i] * ga;
+        ab += gr[i] * gb + gr[3 + i] * ga;
+        bb += 2.0 * gr[3 + i] * gb;
+      }
+      u[2] = aa;
+      u[3] = ab;
+      u[4] = bb;
+    }
+  }
+}
+
+// v = H u for the packed upper triangle h of the kernel
+template <int MU> KINT_FN void kernel_times(const double *h, const double *u, double *v) {
+  for (int a = 0; a < MU; ++a)
+    v[a] = 0.0;
+  for (int a = 0, q = 0; a < MU; ++a)
+    for (int b = a; b < MU; ++b, ++q) {
+      v[a] += h[q] * u[b];
+      if (b != a)
+        v[b] += h[q] * u[a];
+    }
+}
 
 KINT_FN constexpr int sym3(int i, int j) {
   return i <= j ? (i == 0 ? j : i == 1 ? 2 + j : 5) : (j == 0 ? i : j == 1 ? 2 + i : 5);
@@ -36,62 +115,87 @@ KINT_FN constexpr int third_comp(int i, int j, int k) {
   return -1;
 }
 
-// rho = 2 sum_o Yo_0^2, grad rho = 4 sum_o Yo_0 Yo_d and tau = sum_o
-// sum_d Yo_d^2 (D = 2 C_o C_o^T)
-template <int K> struct HessGround {
+// rho = occ sum_o Yo_0^2, grad rho = 2 occ sum_o Yo_0 Yo_d and tau = sum_o
+// sum_d Yo_d^2, per spin
+template <int K, bool POL = false> struct HessGround {
   const double *Yo;
-  int ldy, n, no;
-  double *rho, *sigma, *grad, *tau; // grad[3 g + d]
+  int ldy, n, no, na;
+  double *rho, *sigma, *grad, *tau;
   KINT_FN void operator()(const int g) const {
-    double r = 0, gr[3] = {0, 0, 0}, t = 0;
-    for (int o = 0; o < no; ++o) {
-      const double *y = Yo + g + size_t(ldy) * o;
-      r += y[0] * y[0];
-      if constexpr (K >= 1)
-        for (int d = 0; d < 3; ++d) {
-          const double yd = y[size_t(1 + d) * n];
-          gr[d] += y[0] * yd;
-          if constexpr (K == 2)
-            t += yd * yd;
-        }
+    constexpr int NS = HessShape<K, POL>::NS;
+    constexpr double occ = HessShape<K, POL>::occ;
+    double r[NS] = {}, gr[NS][3] = {}, t = 0;
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+      const int o0 = s == 0 ? 0 : na, o1 = POL && s == 0 ? na : no;
+      for (int o = o0; o < o1; ++o) {
+        const double *y = Yo + g + size_t(ldy) * o;
+        r[s] += y[0] * y[0];
+        if constexpr (K >= 1)
+#pragma unroll
+          for (int d = 0; d < 3; ++d) {
+            const double yd = y[size_t(1 + d) * n];
+            gr[s][d] += y[0] * yd;
+            if constexpr (K == 2)
+              t += yd * yd;
+          }
+      }
     }
-    rho[g] = 2.0 * r;
+    for (int s = 0; s < NS; ++s) {
+      rho[NS * g + s] = occ * r[s];
+      if constexpr (K >= 1)
+        for (int d = 0; d < 3; ++d)
+          grad[3 * (NS * g + s) + d] = 2.0 * occ * gr[s][d];
+    }
     if constexpr (K == 2)
       tau[g] = t;
     if constexpr (K >= 1) {
-      for (int d = 0; d < 3; ++d)
-        grad[3 * g + d] = 4.0 * gr[d];
-      sigma[g] = 16.0 * (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
+      const double *G = grad + 3 * NS * size_t(g);
+      auto dot = [&](int a, int b) {
+        return G[3 * a] * G[3 * b] + G[3 * a + 1] * G[3 * b + 1] + G[3 * a + 2] * G[3 * b + 2];
+      };
+      if constexpr (POL) {
+        sigma[3 * g] = dot(0, 0);
+        sigma[3 * g + 1] = dot(0, 1);
+        sigma[3 * g + 2] = dot(1, 1);
+      } else {
+        sigma[g] = dot(0, 0);
+      }
     }
   }
 };
 
-// The ground state's potential coefficients c0 (weighted) and cu (not), the
-// weight ws (0 where the density is below the threshold) and the integrand
-// e = exc rho at the grid's own index.
-template <int K> struct HessCoef {
+// The ground state's potential coefficients c0 (weighted) and cu (not), per
+// spin [(q + KC s) n + g]: 1/2 v_rho^s, V^s_d (and 1/2 v_tau); the weight ws
+// (0 where the density is below the threshold) and the integrand e = exc rho
+// at the grid's own index.
+template <int K, bool POL = false> struct HessCoef {
   const double *pts; // block's first
   const double *rho, *grad, *exc, *vrho, *vsigma, *vtau;
   const int *source; // block's first
   int n;
   double thr;
-  double *c0, *cu, *ws, *e; // c0[q n + g]
+  double *c0, *cu, *ws, *e;
   KINT_FN void operator()(const int g) const {
+    constexpr int NS = HessShape<K, POL>::NS, KC = HessShape<K, POL>::KC;
     const double w = pts[4 * g + 3];
-    const bool live = rho[g] >= thr && w != 0.0;
+    const double rt = POL ? rho[NS * g] + rho[NS * g + NS - 1] : rho[g];
+    const bool live = rt >= thr && w != 0.0;
     const double wl = live ? w : 0.0;
     ws[g] = wl;
     if (e)
-      e[source[g]] = live ? exc[g] * rho[g] : 0.0;
-    const double vr = live ? vrho[g] : 0.0;
-    cu[g] = 0.5 * vr;
-    c0[g] = 0.5 * wl * vr;
-    if constexpr (K >= 1) {
-      const double vs = live ? vsigma[g] : 0.0;
-      for (int d = 0; d < 3; ++d) {
-        cu[size_t(1 + d) * n + g] = 2.0 * vs * grad[3 * g + d];
-        c0[size_t(1 + d) * n + g] = 2.0 * wl * vs * grad[3 * g + d];
-      }
+      e[source[g]] = live ? exc[g] * rt : 0.0;
+    for (int s = 0; s < NS; ++s) {
+      double *u = cu + size_t(KC) * s * n, *c = c0 + size_t(KC) * s * n;
+      const double vr = live ? vrho[NS * g + s] : 0.0;
+      u[g] = 0.5 * vr;
+      c[g] = 0.5 * wl * vr;
+      if constexpr (K >= 1)
+        for (int d = 0; d < 3; ++d) {
+          const double V = live ? spin_V<POL>(grad, vsigma, g, s, d) : 0.0;
+          u[size_t(1 + d) * n + g] = V;
+          c[size_t(1 + d) * n + g] = wl * V;
+        }
     }
     if constexpr (K == 2) {
       const double vt = live ? vtau[g] : 0.0;
@@ -124,34 +228,45 @@ struct HessAtomPsi {
 // rho^X = -4 sum_o psi_a Yo_0, grad_i rho^X = -4 sum_o (psi_ia Yo_0 +
 // psi_a Yo_i) and tau^X = -2 sum_o sum_i psi_ia Yo_i, the basis moving and
 // the points fixed: D1[g + n (c + KD X)] (c = 0 rho, 1-3 grad, 4 tau).
-template <int K> struct HessFirst {
+// (Unrestricted per spin, with 2 occ in place of 4: D1[g + n (c + KD (s +
+// NS X))].)
+template <int K, bool POL = false> struct HessFirst {
   const double *psi, *Yo;
-  int ldy, n, no, np_;
+  int ldy, n, no, na, np_;
   double *D1;
   KINT_FN void operator()(const int g, const int X) const {
-    constexpr int KD = HessShape<K>::KD;
+    constexpr int KD = HessShape<K, POL>::KD, NS = HessShape<K, POL>::NS;
+    constexpr double occ = HessShape<K, POL>::occ;
     const int A = X / 3, a = X % 3;
     const double *pa = psi + g + size_t(n) * no * (np_ * A + a);
-    double r = 0, gi[3] = {0, 0, 0}, t = 0;
-    for (int o = 0; o < no; ++o) {
-      const double y0 = Yo[g + size_t(ldy) * o], p = pa[size_t(n) * o];
-      r += p * y0;
-      if constexpr (K >= 1)
-        for (int i = 0; i < 3; ++i) {
-          const double pia = psi[g + size_t(n) * (o + size_t(no) * (np_ * A + 3 + sym3(i, a)))];
-          const double yi = Yo[g + size_t(1 + i) * n + size_t(ldy) * o];
-          gi[i] += pia * y0 + p * yi;
-          if constexpr (K == 2)
-            t += pia * yi;
-        }
+    double r[NS] = {}, gi[NS][3] = {}, t = 0;
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+      const int o0 = s == 0 ? 0 : na, o1 = POL && s == 0 ? na : no;
+      for (int o = o0; o < o1; ++o) {
+        const double y0 = Yo[g + size_t(ldy) * o], p = pa[size_t(n) * o];
+        r[s] += p * y0;
+        if constexpr (K >= 1)
+#pragma unroll
+          for (int i = 0; i < 3; ++i) {
+            const double pia =
+                psi[g + size_t(n) * (o + size_t(no) * (np_ * A + 3 + sym3(i, a)))];
+            const double yi = Yo[g + size_t(1 + i) * n + size_t(ldy) * o];
+            gi[s][i] += pia * y0 + p * yi;
+            if constexpr (K == 2)
+              t += pia * yi;
+          }
+      }
     }
-    double *d = D1 + g + size_t(n) * KD * X;
-    d[0] = -4.0 * r;
-    if constexpr (K >= 1)
-      for (int i = 0; i < 3; ++i)
-        d[size_t(1 + i) * n] = -4.0 * gi[i];
+    for (int s = 0; s < NS; ++s) {
+      double *d = D1 + g + size_t(n) * KD * (s + NS * X);
+      d[0] = -2.0 * occ * r[s];
+      if constexpr (K >= 1)
+        for (int i = 0; i < 3; ++i)
+          d[size_t(1 + i) * n] = -2.0 * occ * gi[s][i];
+    }
     if constexpr (K == 2)
-      d[size_t(4) * n] = -2.0 * t;
+      D1[g + size_t(n) * (4 + KD * X)] = -2.0 * t;
   }
 };
 
@@ -174,49 +289,61 @@ struct HessLocalProject {
 
 // The kernel response's coefficients to the first derivatives D1 (as
 // ResponseCoefficients): cX[g + n (q + KD X)], q as c0's
-template <int K> struct HessRespCoef {
+template <int K, bool POL = false> struct HessRespCoef {
   const double *D1, *ws, *grad, *vsigma, *v2;
   int n;
   double *cX;
   KINT_FN void operator()(const int g, const int X) const {
-    constexpr int KD = HessShape<K>::KD, M = K + 1, NH = M * (M + 1) / 2;
-    const double *d = D1 + g + size_t(n) * KD * X;
-    double x[3] = {d[0], 0.0, K == 2 ? d[size_t(4) * n] : 0.0};
-    if constexpr (K >= 1)
-      for (int i = 0; i < 3; ++i)
-        x[1] += 2.0 * grad[3 * g + i] * d[size_t(1 + i) * n];
-    const double *h = v2 + size_t(NH) * g;
-    double v1[3] = {0, 0, 0};
-    for (int a = 0, q = 0; a < M; ++a)
-      for (int b = a; b < M; ++b, ++q) {
-        v1[a] += h[q] * x[b];
-        if (b != a)
-          v1[b] += h[q] * x[a];
-      }
+    using Sh = HessShape<K, POL>;
+    constexpr int KD = Sh::KD, NS = Sh::NS, MU = Sh::MU;
+    const double *d = D1 + g + size_t(n) * KD * NS * X;
+    const double *gr = grad + 3 * NS * size_t(g);
+    double u[MU], v1[MU];
+    density_vars<K, POL>(d, n, gr, u);
+    kernel_times<MU>(v2 + size_t(Sh::NH) * g, u, v1);
     const double w = ws[g];
-    double *c = cX + g + size_t(n) * KD * X;
-    c[0] = 0.5 * w * v1[0];
-    if constexpr (K >= 1)
-      for (int i = 0; i < 3; ++i)
-        c[size_t(1 + i) * n] =
-            w * (2.0 * v1[1] * grad[3 * g + i] + 2.0 * vsigma[g] * d[size_t(1 + i) * n]);
-    if constexpr (K == 2)
-      c[size_t(4) * n] = 0.5 * w * v1[2];
+    double *c = cX + g + size_t(n) * KD * NS * X;
+    if constexpr (!POL) {
+      c[0] = 0.5 * w * v1[0];
+      if constexpr (K >= 1)
+        for (int i = 0; i < 3; ++i)
+          c[size_t(1 + i) * n] =
+              w * (2.0 * v1[1] * gr[i] + 2.0 * vsigma[g] * d[size_t(1 + i) * n]);
+      if constexpr (K == 2)
+        c[size_t(4) * n] = 0.5 * w * v1[2];
+    } else {
+      // dV^s_i = 2 (dvs_ss grad_s + vs_ss g1_s) + dvs_ab grad_s' + vs_ab g1_s'
+      const double *vs = vsigma + 3 * size_t(g);
+      for (int s = 0; s < 2; ++s) {
+        double *cs = c + size_t(n) * KD * s;
+        cs[0] = 0.5 * w * v1[s];
+        if constexpr (K >= 1)
+          for (int i = 0; i < 3; ++i) {
+            const double g1s = d[size_t(KD * s + 1 + i) * n],
+                         g1o = d[size_t(KD * (1 - s) + 1 + i) * n];
+            cs[size_t(1 + i) * n] =
+                w * (2.0 * (v1[2 + 2 * s] * gr[3 * s + i] + vs[2 * s] * g1s) +
+                     v1[3] * gr[3 * (1 - s) + i] + vs[1] * g1o);
+          }
+      }
+    }
   }
 };
 
 // dV/dX C_o's per point vectors (points fixed), R[g + n (q + KC (o + no X))]:
 // the kernel response (cX) and the potential's own basis derivative (c0)
-template <int K> struct HessFockR {
-  const double *cX, *c0, *psi, *Yo;
-  int ldy, n, no, np_;
+template <int K, bool POL = false> struct HessFockR {
+  const double *cX, *c0_, *psi, *Yo;
+  int ldy, n, no, na, np_;
   double *R;
   KINT_FN void operator()(const int g, const int j) const {
-    constexpr int KD = HessShape<K>::KD, KR = HessShape<K>::KR;
+    constexpr int KD = HessShape<K, POL>::KD, KR = HessShape<K, POL>::KR,
+                  NS = HessShape<K, POL>::NS;
     const int o = j % no, X = j / no;
-    const int A = X / 3, a = X % 3;
+    const int A = X / 3, a = X % 3, s = spin_of<POL>(o, na);
     auto psiq = [&](int q) { return psi[g + size_t(n) * (o + size_t(no) * (np_ * A + q))]; };
-    const double *c = cX + g + size_t(n) * KD * X;
+    const double *c = cX + g + size_t(n) * KD * (s + NS * X);
+    const double *c0 = c0_ + size_t(n) * KD * s;
     const double y0 = Yo[g + size_t(ldy) * o], pa = psiq(a);
     double r0 = 2.0 * c[0] * y0 - 2.0 * c0[g] * pa;
     double *out = R + g + size_t(n) * KR * (o + size_t(no) * X);
@@ -237,11 +364,12 @@ template <int K> struct HessFockR {
 
 // The rows term's right-hand sides: B[g + n (o + no q)]: q = 0
 // sum_q c0_q Yo_q + c0_0 Yo_0, q = d c0_d Yo_0 (+ c0_tau Yo_d)
-template <int K> struct HessRowsRHS {
-  const double *c0, *Yo;
-  int ldy, n, no;
+template <int K, bool POL = false> struct HessRowsRHS {
+  const double *c0_, *Yo;
+  int ldy, n, no, na;
   double *B;
   KINT_FN void operator()(const int g, const int o) const {
+    const double *c0 = c0_ + size_t(n) * HessShape<K, POL>::KC * spin_of<POL>(o, na);
     const double y0 = Yo[g + size_t(ldy) * o];
     double b0 = 2.0 * c0[g] * y0;
     if constexpr (K >= 1)
@@ -296,11 +424,12 @@ template <int K> struct HessRows {
 // Q[g + n (f + nf o)] = sum_q X_q(g, f) R0_q(g, o), R0 the ground state's
 // dV C_o vectors from the unweighted coefficients, for the weights'
 // derivatives; a thread per (g, f) over the orbitals
-template <int K> struct HessWeightQ {
-  const double *X, *cu, *Yo, *ws;
-  int ldx, ldy, n, nf, no;
+template <int K, bool POL = false> struct HessWeightQ {
+  const double *X, *cu_, *Yo, *ws;
+  int ldx, ldy, n, nf, no, na;
   double *Q;
   KINT_FN void operator()(const int g, const int f) const {
+    constexpr int NS = HessShape<K, POL>::NS, KC = HessShape<K, POL>::KC;
     double *q = Q + g + size_t(n) * f;
     const size_t qs = size_t(n) * nf;
     if (ws[g] == 0.0) {
@@ -309,15 +438,18 @@ template <int K> struct HessWeightQ {
       return;
     }
     const double *x = X + g + size_t(ldx) * f;
-    const double x0 = x[0], c0 = 2.0 * cu[g];
-    const double ct = K == 2 ? cu[size_t(4) * n + g] : 0.0;
-    double xc = 0, cd[3] = {0, 0, 0};
-    if constexpr (K >= 1)
-      for (int d = 0; d < 3; ++d) {
-        cd[d] = cu[size_t(1 + d) * n + g];
-        xc += x[size_t(1 + d) * n] * cd[d];
-      }
-    for (int o = 0; o < no; ++o) {
+    for (int s = 0; s < NS; ++s) {
+      const double *cu = cu_ + size_t(n) * KC * s;
+      const double x0 = x[0], c0 = 2.0 * cu[g];
+      const double ct = K == 2 ? cu[size_t(4) * n + g] : 0.0;
+      double xc = 0, cd[3] = {0, 0, 0};
+      if constexpr (K >= 1)
+        for (int d = 0; d < 3; ++d) {
+          cd[d] = cu[size_t(1 + d) * n + g];
+          xc += x[size_t(1 + d) * n] * cd[d];
+        }
+      const int o0 = POL && s == 1 ? na : 0, o1 = POL && s == 0 ? na : no;
+      for (int o = o0; o < o1; ++o) {
       const double *y = Yo + g + size_t(ldy) * o;
       double r0 = c0 * y[0], rt = 0;
       if constexpr (K >= 1)
@@ -327,59 +459,61 @@ template <int K> struct HessWeightQ {
             rt += x[size_t(1 + d) * n] * y[size_t(1 + d) * n];
         }
       q[qs * o] = x0 * r0 + xc * y[0] + ct * rt;
+      }
     }
   }
 };
 
-// The Hessian's kernel terms: L = [rho^X; sigma^X; (tau^X;) grad rho^X]
-// and R = [w f (rho^X, sigma^X, tau^X) per variable; 2 w vs grad rho^X],
-// stacked rows (KL n per coordinate), from the projected D1; and Fb =
-// vr rho^X + vs sigma^X + vt tau^X for the weights' cross terms.
-template <int K> struct HessKernelLR {
+// The Hessian's kernel terms: L = [u; grad rho^X (per spin)] and R = [w H u;
+// w dV^s from grad rho^X (restricted 2 w vs grad rho^X)], u the density
+// variables' first derivatives (density_vars), stacked rows (KL n per
+// coordinate), from the projected D1; and Fb = v . u for the weights' cross
+// terms.
+template <int K, bool POL = false> struct HessKernelLR {
   const double *D1, *ws, *grad, *vrho, *vsigma, *vtau, *v2;
   int n;
   double *L, *Rm, *Fb;
   KINT_FN void operator()(const int g, const int X) const {
-    constexpr int KD = HessShape<K>::KD, KL = HessShape<K>::KL, M = K + 1,
-                  NH = M * (M + 1) / 2;
-    const double *d = D1 + g + size_t(n) * KD * X;
+    using Sh = HessShape<K, POL>;
+    constexpr int KD = Sh::KD, KL = Sh::KL, NS = Sh::NS, MU = Sh::MU;
+    const double *d = D1 + g + size_t(n) * KD * NS * X;
+    const double *gr = grad + 3 * NS * size_t(g);
     const double w = ws[g];
-    const double *h = v2 + size_t(NH) * g;
+    double u[MU], v1[MU];
+    density_vars<K, POL>(d, n, gr, u);
+    kernel_times<MU>(v2 + size_t(Sh::NH) * g, u, v1);
     double *l = L + g + size_t(n) * KL * X, *r = Rm + g + size_t(n) * KL * X;
-    const double r1 = d[0];
-    l[0] = r1;
-    if constexpr (K == 0) {
-      r[0] = w * h[0] * r1;
-      Fb[g + size_t(n) * X] = w != 0.0 ? vrho[g] * r1 : 0.0;
-    } else if constexpr (K == 1) {
-      double s1 = 0;
-      for (int i = 0; i < 3; ++i)
-        s1 += 2.0 * grad[3 * g + i] * d[size_t(1 + i) * n];
-      l[n] = s1;
-      r[0] = w * (h[0] * r1 + h[1] * s1);
-      r[n] = w * (h[1] * r1 + h[2] * s1);
-      for (int i = 0; i < 3; ++i) {
-        l[size_t(2 + i) * n] = d[size_t(1 + i) * n];
-        r[size_t(2 + i) * n] = 2.0 * w * vsigma[g] * d[size_t(1 + i) * n];
-      }
-      Fb[g + size_t(n) * X] = w != 0.0 ? vrho[g] * r1 + vsigma[g] * s1 : 0.0;
-    } else {
-      // h: rr, rs, rt, ss, st, tt
-      double s1 = 0;
-      for (int i = 0; i < 3; ++i)
-        s1 += 2.0 * grad[3 * g + i] * d[size_t(1 + i) * n];
-      const double t1 = d[size_t(4) * n];
-      l[n] = s1;
-      l[size_t(2) * n] = t1;
-      r[0] = w * (h[0] * r1 + h[1] * s1 + h[2] * t1);
-      r[n] = w * (h[1] * r1 + h[3] * s1 + h[4] * t1);
-      r[size_t(2) * n] = w * (h[2] * r1 + h[4] * s1 + h[5] * t1);
-      for (int i = 0; i < 3; ++i) {
-        l[size_t(3 + i) * n] = d[size_t(1 + i) * n];
-        r[size_t(3 + i) * n] = 2.0 * w * vsigma[g] * d[size_t(1 + i) * n];
-      }
-      Fb[g + size_t(n) * X] = w != 0.0 ? vrho[g] * r1 + vsigma[g] * s1 + vtau[g] * t1 : 0.0;
+    double fb = 0;
+    for (int m = 0; m < MU; ++m) {
+      l[size_t(m) * n] = u[m];
+      r[size_t(m) * n] = w * v1[m];
     }
+    if constexpr (!POL) {
+      fb = vrho[g] * u[0];
+      if constexpr (K >= 1) {
+        fb += vsigma[g] * u[1];
+        for (int i = 0; i < 3; ++i) {
+          l[size_t(MU + i) * n] = d[size_t(1 + i) * n];
+          r[size_t(MU + i) * n] = 2.0 * w * vsigma[g] * d[size_t(1 + i) * n];
+        }
+      }
+      if constexpr (K == 2)
+        fb += vtau[g] * u[2];
+    } else {
+      fb = vrho[2 * g] * u[0] + vrho[2 * g + 1] * u[1];
+      if constexpr (K >= 1) {
+        const double *vs = vsigma + 3 * size_t(g);
+        fb += vs[0] * u[2] + vs[1] * u[3] + vs[2] * u[4];
+        for (int s = 0; s < 2; ++s)
+          for (int i = 0; i < 3; ++i) {
+            const double g1s = d[size_t(KD * s + 1 + i) * n],
+                         g1o = d[size_t(KD * (1 - s) + 1 + i) * n];
+            l[size_t(MU + 3 * s + i) * n] = g1s;
+            r[size_t(MU + 3 * s + i) * n] = w * (2.0 * vs[2 * s] * g1s + vs[1] * g1o);
+          }
+      }
+    }
+    Fb[g + size_t(n) * X] = w != 0.0 ? fb : 0.0;
   }
 };
 
@@ -388,13 +522,16 @@ template <int K> struct HessKernelLR {
 // sym((alpha + beta)^T delta), as AD = alpha + beta and DB = delta per
 // coordinate (n no rows); a meta-GGA's tau adds 1/2 sum_i (w vt psi_ia)^T
 // psi_ib (rows n no (1 + i)): AD[g + n (o + no (p + KP X))]
-template <int K> struct HessPairs {
+// (Unrestricted: alpha, beta per spin with v_rho^s and V^s; the products
+// take occ in place of 2.)
+template <int K, bool POL = false> struct HessPairs {
   const double *psi, *ws, *grad, *vrho, *vsigma, *vtau;
-  int n, no, np_;
+  int n, no, na, np_;
   double *AD, *DB;
   KINT_FN void operator()(const int g, const int j) const {
+    constexpr int NS = HessShape<K, POL>::NS;
     const int o = j % no, X = j / no;
-    const int A = X / 3, a = X % 3;
+    const int A = X / 3, a = X % 3, sp = spin_of<POL>(o, na);
     auto psiq = [&](int q) { return psi[g + size_t(n) * (o + size_t(no) * (np_ * A + q))]; };
     const double w = ws[g];
     const double pa = psiq(a);
@@ -402,12 +539,12 @@ template <int K> struct HessPairs {
     if constexpr (K >= 1) {
       double s = 0;
       for (int i = 0; i < 3; ++i)
-        s += grad[3 * g + i] * psiq(3 + sym3(i, a));
-      b = 2.0 * w * vsigma[g] * s;
+        s += spin_V<POL>(grad, vsigma, g, sp, i) * psiq(3 + sym3(i, a));
+      b = w * s;
     }
-    constexpr int KP = HessShape<K>::KP;
+    constexpr int KP = HessShape<K, POL>::KP;
     const size_t i = size_t(n) * no * KP * X + g + size_t(n) * o;
-    AD[i] = w * vrho[g] * pa + 2.0 * b;
+    AD[i] = w * vrho[NS * g + sp] * pa + 2.0 * b;
     DB[i] = pa;
     if constexpr (K == 2) {
       const double hw = 0.5 * w * vtau[g];
@@ -424,30 +561,36 @@ template <int K> struct HessPairs {
 // 2 sum_(mu on A) [w vr d_ab phi Xt + 2 w vs sum_i grad_i (d_iab phi Xt +
 // d_ab phi Xt_i) (+ 1/2 w vt sum_i d_iab phi Xt_i)], Xt = phi D, Xt_i =
 // d_i phi D ([q n + g + ldt f])
-template <int K> struct HessSameFn {
+// (Unrestricted: summed over the spins, Xt^s = [phi; grad phi] P^s at
+// Xt + s ldt nf.)
+template <int K, bool POL = false> struct HessSameFn {
   const double *X, *Xt, *ws, *grad, *vrho, *vsigma, *vtau;
   const int *afn_off, *afn;
-  int ldx, ldt, n;
+  int ldx, ldt, n, nf;
   double *q;
   KINT_FN void operator()(const int g, const int j) const {
-    const int s = j % 6, A = j / 6;
+    constexpr int NS = HessShape<K, POL>::NS;
+    const int s6 = j % 6, A = j / 6;
     constexpr int I[6] = {0, 0, 0, 1, 1, 2}, J[6] = {0, 1, 2, 1, 2, 2};
-    const int a = I[s], b = J[s];
+    const int a = I[s6], b = J[s6];
     const double w = ws[g];
     double v = 0;
     if (w != 0.0) {
-      const double wvr = w * vrho[g], hwt = K == 2 ? 0.5 * w * vtau[g] : 0.0;
-      double gw[3] = {0, 0, 0};
       int c3[3] = {0, 0, 0};
       if constexpr (K >= 1)
-        for (int i = 0; i < 3; ++i) {
-          gw[i] = 2.0 * w * vsigma[g] * grad[3 * g + i];
+        for (int i = 0; i < 3; ++i)
           c3[i] = third_comp(i, a, b);
-        }
       const int cab = 4 + sym3(a, b);
+      for (int sp = 0; sp < NS; ++sp) {
+      const double wvr = w * vrho[NS * g + sp], hwt = K == 2 ? 0.5 * w * vtau[g] : 0.0;
+      double gw[3] = {0, 0, 0};
+      if constexpr (K >= 1)
+        for (int i = 0; i < 3; ++i)
+          gw[i] = w * spin_V<POL>(grad, vsigma, g, sp, i);
       for (int k = afn_off[A]; k < afn_off[A + 1]; ++k) {
         const int f = afn[k];
-        const double *x = X + g + size_t(ldx) * f, *t = Xt + g + size_t(ldt) * f;
+        const double *x = X + g + size_t(ldx) * f,
+                     *t = Xt + g + size_t(ldt) * f + size_t(ldt) * nf * sp;
         const double xab = x[size_t(cab) * n];
         double c = wvr * xab * t[0];
         if constexpr (K >= 1)
@@ -458,6 +601,7 @@ template <int K> struct HessSameFn {
               c += hwt * x3 * ti;
           }
         v += c;
+      }
       }
     }
     q[g + size_t(n) * j] = 2.0 * v;

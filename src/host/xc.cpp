@@ -148,14 +148,14 @@ void XC::set_response_orbitals(const double *Co, int nocc, bool fp32) {
 }
 
 void XC::hessian_terms(const double *Co, int nocc, double density_threshold, double *H,
-                       double *F, double *e) const {
+                       double *F, double *e, int n_alpha) const {
   auto &im = *m_impl;
   const int n = im.ao.nbf(), n3 = 3 * int(im.grid.device().atoms.extent(0));
   kint::Matrix C(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::hess_Co"), n, nocc);
   if (nocc > 0)
     Kokkos::deep_copy(C, ConstHostMatrix(Co, n, nocc));
   const auto t = im.plan->hessian_terms(C, im.shell_atom, density_threshold, H != nullptr,
-                                        F != nullptr);
+                                        F != nullptr, n_alpha);
   if (H) {
     Kokkos::deep_copy(HostMatrix(H, n3, n3), t.H);
     if (e)

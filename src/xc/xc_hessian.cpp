@@ -1,4 +1,5 @@
-// The closed-shell XC energy's nuclear Hessian terms (LDA, GGA, meta-GGA) and the XC potential's
+// The XC energy's nuclear Hessian terms (LDA, GGA, meta-GGA; unrestricted
+// LDA and GGA) and the XC potential's
 // nuclear derivatives (contracted with C_o), on the plan's chunks, taken in
 // blocks of whole grid batches. Per block the derivatives with the basis
 // functions moving are formed per point and local coordinate (the chunk's
@@ -118,15 +119,16 @@ struct CrossOut {
   }
 };
 
-template <int K, typename Impl>
-void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shell_atom,
+template <int K, bool POL, typename Impl>
+void hessian_impl(const Impl &im, const Matrix &Co, int na, const std::vector<int> &shell_atom,
                   double thr, bool want_h, bool want_f, XCHessianTerms &out) {
   using linalg::Op;
   constexpr int NQ = K == 0 ? 10 : 20; // collocation to the third derivative
   constexpr int NY = K == 0 ? 1 : 4;   // Yo's components
   constexpr int NP = K == 0 ? 3 : 9;   // psi per atom
-  using Sh = detail::xc::HessShape<K>;
-  constexpr int KD = Sh::KD, KC = Sh::KC, KR = Sh::KR, KL = Sh::KL, KP = Sh::KP;
+  using Sh = detail::xc::HessShape<K, POL>;
+  constexpr int KD = Sh::KD, KC = Sh::KC, KR = Sh::KR, KL = Sh::KL, KP = Sh::KP, NS = Sh::NS,
+                NG = Sh::NG;
   // The Hessian's kernel and weight products are native fp64: their factors
   // carry the functional's kernel, whose range at low densities emulation
   // does not keep; their outputs are small.
@@ -144,7 +146,7 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
   const int natom = int(gd.atoms.extent(0)), n3 = 3 * natom;
   const Basis::Device bs = im.ao.device();
   const bool pure = im.ao.pure();
-  const int nh = im.func.kernel_size(false);
+  const int nh = im.func.kernel_size(POL);
   const detail::xc::Terms terms = detail::xc::terms_of(im.func.terms());
 
   // the atom of each function; grid batches on the host
@@ -187,24 +189,24 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
   // where the per-point buffers would pass 1 GiB
   const size_t per_point = size_t(NQ) * mf + size_t(NY) * (no + mf) + size_t(no) * NP * maxA +
                            size_t(KR) * no * m3 + size_t(mf) * no + size_t(2 * KP) * no * m3 +
-                           size_t(2 * KL + 3 * KD) * m3;
+                           size_t(2 * KL + 3 * KD * NS) * m3 + size_t(NY) * mf * (NS - 1);
   const int pb = std::max(
       int(std::clamp<size_t>((size_t(1) << 30) / (sizeof(double) * per_point), 512, 2048)),
       im.grid.max_batch_size());
   auto dv = [](const char *name, size_t n) { return DV(name, std::max<size_t>(n, 1)); };
   const size_t P = size_t(pb);
   DV Xc = dv("xch_X", NQ * P * mf), Col = dv("xch_C", size_t(mf) * no),
-     Yo = dv("xch_Yo", NY * P * no), Xt = dv("xch_Xt", NY * P * mf);
-  DV rho = dv("xch_rho", P), sigma = dv("xch_sigma", P), tau = dv("xch_tau", P),
-     grad = dv("xch_grad", 3 * P), exc = dv("xch_exc", P), vrho = dv("xch_vrho", P),
-     vsigma = dv("xch_vsigma", P), vtau = dv("xch_vtau", P), v2 = dv("xch_v2", nh * P),
-     c0 = dv("xch_c0", KC * P), cu = dv("xch_cu", KC * P), ws = dv("xch_ws", P);
-  DV psi = dv("xch_psi", P * no * NP * maxA), D1 = dv("xch_D1", P * KD * m3),
-     D1p = dv("xch_D1p", P * KD * m3);
+     Yo = dv("xch_Yo", NY * P * no), Xt = dv("xch_Xt", NS * NY * P * mf);
+  DV rho = dv("xch_rho", NS * P), sigma = dv("xch_sigma", NG * P), tau = dv("xch_tau", P),
+     grad = dv("xch_grad", 3 * NS * P), exc = dv("xch_exc", P), vrho = dv("xch_vrho", NS * P),
+     vsigma = dv("xch_vsigma", NG * P), vtau = dv("xch_vtau", P), v2 = dv("xch_v2", nh * P),
+     c0 = dv("xch_c0", NS * KC * P), cu = dv("xch_cu", NS * KC * P), ws = dv("xch_ws", P);
+  DV psi = dv("xch_psi", P * no * NP * maxA), D1 = dv("xch_D1", P * NS * KD * m3),
+     D1p = dv("xch_D1p", P * NS * KD * m3);
   // the partition weights' derivatives, per chunk: dW[X np + g]
   DV dW = dv("xch_dW", size_t(im.max_np) * n3),
      bscr = dv("xch_becke_scratch", natom > 1 ? size_t(im.max_np) * 6 * natom : 0);
-  DV cX = want_f ? dv("xch_cX", P * KD * m3) : DV(), R = want_f ? dv("xch_R", P * KR * no * m3) : DV(),
+  DV cX = want_f ? dv("xch_cX", P * NS * KD * m3) : DV(), R = want_f ? dv("xch_R", P * KR * no * m3) : DV(),
      Brow = want_f ? dv("xch_B", P * no * KR) : DV(),
      Q = want_f ? dv("xch_Q", size_t(mf) * no * P) : DV(),
      Fl = want_f ? dv("xch_Fl", size_t(mf) * no * m3) : DV(),
@@ -340,14 +342,14 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
       gemm(Op::N, Op::N, ldy, no, nf, 1.0, Xc.data(), ldx, Col.data(), nf, 0.0, Yo.data(), ldy);
       // ldy rows of an ldx-row matrix: Yo's components are X's first NY
       Kokkos::parallel_for("kint::xc::hess_ground", Range<>(0, n),
-                           detail::xc::HessGround<K>{Yo.data(), ldy, n, no, rho.data(), sigma.data(),
-                                                     grad.data(), tau.data()});
-      detail::xc::evaluate_terms(terms, false, im.func.family(), n, rho.data(), sigma.data(),
+                           detail::xc::HessGround<K, POL>{Yo.data(), ldy, n, no, na, rho.data(),
+                                                          sigma.data(), grad.data(), tau.data()});
+      detail::xc::evaluate_terms(terms, POL, im.func.family(), n, rho.data(), sigma.data(),
                                  tau.data(), exc.data(), vrho.data(), vsigma.data(), vtau.data());
-      im.func.kernel(n, false, rho.data(), sigma.data(), tau.data(), v2.data());
+      im.func.kernel(n, POL, rho.data(), sigma.data(), tau.data(), v2.data());
       Kokkos::parallel_for(
           "kint::xc::hess_coef", Range<>(0, n),
-          detail::xc::HessCoef<K>{cp, rho.data(), grad.data(), exc.data(), vrho.data(),
+          detail::xc::HessCoef<K, POL>{cp, rho.data(), grad.data(), exc.data(), vrho.data(),
                                   vsigma.data(), vtau.data(), src.data() + c.g0 + p0, n, thr, c0.data(),
                                   cu.data(), ws.data(), want_h ? out.e.data() : nullptr});
       lap(1);
@@ -355,18 +357,18 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
                            detail::xc::HessAtomPsi{Xc.data(), Col.data(), d_afn_off.data(),
                                                    d_afn.data(), ldx, n, nf, no, NP, psi.data()});
       Kokkos::parallel_for("kint::xc::hess_first", rect(n, n3l),
-                           detail::xc::HessFirst<K>{psi.data(), Yo.data(), ldy, n, no, NP,
-                                                    D1.data()});
+                           detail::xc::HessFirst<K, POL>{psi.data(), Yo.data(), ldy, n, no, na, NP,
+                                                         D1.data()});
       lap(2);
       const double *dWb = dW.data() + p0; // the block's rows of dW
       lap(3);
       if (want_f) {
         Kokkos::parallel_for("kint::xc::hess_respcoef", rect(n, n3l),
-                             detail::xc::HessRespCoef<K>{D1.data(), ws.data(), grad.data(),
+                             detail::xc::HessRespCoef<K, POL>{D1.data(), ws.data(), grad.data(),
                                                          vsigma.data(), v2.data(), n, cX.data()});
         Kokkos::parallel_for("kint::xc::hess_fock_r", rect(n, no * n3l),
-                             detail::xc::HessFockR<K>{cX.data(), c0.data(), psi.data(), Yo.data(),
-                                                      ldy, n, no, NP, R.data()});
+                             detail::xc::HessFockR<K, POL>{cX.data(), c0.data(), psi.data(),
+                                                           Yo.data(), ldy, n, no, na, NP, R.data()});
         Kokkos::parallel_for("kint::xc::hess_project_r", rect(n, KR * no),
                              detail::xc::HessLocalProject{R.data(), d_pl.data(), n, KR * no, nA});
         // [phi; grad phi]^T R
@@ -375,8 +377,8 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
         lap(4);
         // the rows of each function's atom, per parent segment
         Kokkos::parallel_for("kint::xc::hess_rows_rhs", rect(n, no),
-                             detail::xc::HessRowsRHS<K>{c0.data(), Yo.data(), ldy, n, no,
-                                                        Brow.data()});
+                             detail::xc::HessRowsRHS<K, POL>{c0.data(), Yo.data(), ldy, n, no, na,
+                                                             Brow.data()});
         {
           const IV d_so = upload(seg_off, "kint::xc::hess_seg_off"),
                    d_sp = upload(seg_pl, "kint::xc::hess_seg_pl");
@@ -389,45 +391,50 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
         // the weights: sum_g dW_X(g) Q_g
         if (natom > 1) {
           Kokkos::parallel_for("kint::xc::hess_weight_q", rect(n, nf),
-                               detail::xc::HessWeightQ<K>{Xc.data(), cu.data(), Yo.data(),
-                                                          ws.data(), ldx, ldy, n, nf, no,
-                                                          Q.data()});
+                               detail::xc::HessWeightQ<K, POL>{Xc.data(), cu.data(), Yo.data(),
+                                                               ws.data(), ldx, ldy, n, nf, no, na,
+                                                               Q.data()});
           gemm(Op::T, Op::N, nf * no, n3, n, 1.0, Q.data(), n, dWb, ldw, 1.0, Fw.data(), nf * no);
         }
       }
 
       lap(6);
       if (want_h) {
-        Kokkos::deep_copy(Kokkos::subview(D1p, std::make_pair(size_t(0), size_t(n) * KD * n3l)),
-                          Kokkos::subview(D1, std::make_pair(size_t(0), size_t(n) * KD * n3l)));
-        Kokkos::parallel_for("kint::xc::hess_project_d1", rect(n, KD),
-                             detail::xc::HessLocalProject{D1p.data(), d_pl.data(), n, KD, nA});
+        const size_t nd1 = size_t(n) * KD * NS * n3l;
+        Kokkos::deep_copy(Kokkos::subview(D1p, std::make_pair(size_t(0), nd1)),
+                          Kokkos::subview(D1, std::make_pair(size_t(0), nd1)));
+        Kokkos::parallel_for("kint::xc::hess_project_d1", rect(n, KD * NS),
+                             detail::xc::HessLocalProject{D1p.data(), d_pl.data(), n, KD * NS, nA});
         Kokkos::parallel_for("kint::xc::hess_kernel_lr", rect(n, n3l),
-                             detail::xc::HessKernelLR<K>{D1p.data(), ws.data(), grad.data(),
+                             detail::xc::HessKernelLR<K, POL>{D1p.data(), ws.data(), grad.data(),
                                                          vrho.data(), vsigma.data(), vtau.data(),
                                                          v2.data(), n, Lm.data(), Rm.data(),
                                                          Fb.data()});
         gemm64(Op::T, Op::N, n3l, n3l, KL * n, 1.0, Lm.data(), KL * n, Rm.data(), KL * n, 1.0,
              Hb.data(), n3l);
         Kokkos::parallel_for("kint::xc::hess_pairs", rect(n, no * n3l),
-                             detail::xc::HessPairs<K>{psi.data(), ws.data(), grad.data(),
-                                                      vrho.data(), vsigma.data(), vtau.data(), n,
-                                                      no, NP, AD.data(), DB.data()});
+                             detail::xc::HessPairs<K, POL>{psi.data(), ws.data(), grad.data(),
+                                                           vrho.data(), vsigma.data(), vtau.data(),
+                                                           n, no, na, NP, AD.data(), DB.data()});
         const int nk = KP * no;
         Kokkos::parallel_for("kint::xc::hess_project_ad", rect(n, nk),
                              detail::xc::HessLocalProject{AD.data(), d_pl.data(), n, nk, nA});
         Kokkos::parallel_for("kint::xc::hess_project_db", rect(n, nk),
                              detail::xc::HessLocalProject{DB.data(), d_pl.data(), n, nk, nA});
-        gemm(Op::T, Op::N, n3l, n3l, n * nk, 4.0, AD.data(), n * nk, DB.data(), n * nk, 1.0,
-             Hb.data(), n3l);
+        gemm(Op::T, Op::N, n3l, n3l, n * nk, 2.0 * Sh::occ, AD.data(), n * nk, DB.data(), n * nk,
+             1.0, Hb.data(), n3l);
         lap(7);
-        // both derivatives on one function: Xt = [phi; grad phi] D
-        gemm(Op::N, Op::T, ldy, nf, no, 2.0, Yo.data(), ldy, Col.data(), nf, 0.0, Xt.data(), ldy);
+        // both derivatives on one function: Xt^s = [phi; grad phi] P^s
+        for (int sp = 0; sp < NS; ++sp) {
+          const int o0 = sp == 0 ? 0 : na, os = POL ? (sp == 0 ? na : no - na) : no;
+          gemm(Op::N, Op::T, ldy, nf, os, Sh::occ, Yo.data() + size_t(ldy) * o0, ldy,
+               Col.data() + size_t(nf) * o0, nf, 0.0, Xt.data() + size_t(ldy) * nf * sp, ldy);
+        }
         Kokkos::parallel_for("kint::xc::hess_samefn", rect(n, 6 * nA),
-                             detail::xc::HessSameFn<K>{Xc.data(), Xt.data(), ws.data(), grad.data(),
-                                                       vrho.data(), vsigma.data(), vtau.data(),
-                                                       d_afn_off.data(),
-                                                       d_afn.data(), ldx, ldy, n, qf.data()});
+                             detail::xc::HessSameFn<K, POL>{Xc.data(), Xt.data(), ws.data(),
+                                                       grad.data(), vrho.data(), vsigma.data(),
+                                                       vtau.data(), d_afn_off.data(),
+                                                       d_afn.data(), ldx, ldy, n, nf, qf.data()});
         {
           const IV d_so = upload(seg_off, "kint::xc::hess_seg_off"),
                    d_sp = upload(seg_pl, "kint::xc::hess_seg_pl");
@@ -485,7 +492,8 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
 } // namespace
 
 XCHessianTerms XCPlan::hessian_terms(const Matrix &Co, const std::vector<int> &shell_atom,
-                                     double density_threshold, bool hessian, bool fock) const {
+                                     double density_threshold, bool hessian, bool fock,
+                                     int n_alpha) const {
   const auto &im = *m_impl;
   if (im.nl)
     throw std::invalid_argument("kint::XCPlan::hessian_terms: VV10 is not supported");
@@ -493,13 +501,24 @@ XCHessianTerms XCPlan::hessian_terms(const Matrix &Co, const std::vector<int> &s
     throw std::invalid_argument("kint::XCPlan::hessian_terms: one atom per shell");
   if (int(Co.extent(0)) != im.ao.nbf())
     throw std::invalid_argument("kint::XCPlan::hessian_terms: C_o is not nbf rows");
+  const bool pol = n_alpha >= 0;
+  if (pol && (im.mgga || n_alpha > int(Co.extent(1))))
+    throw std::invalid_argument(
+        im.mgga ? "kint::XCPlan::hessian_terms: unrestricted meta-GGAs are not supported"
+                : "kint::XCPlan::hessian_terms: n_alpha exceeds C_o's columns");
   XCHessianTerms out;
+  const auto &C = Co;
+  const double thr = density_threshold;
   if (im.mgga)
-    hessian_impl<2>(im, Co, shell_atom, density_threshold, hessian, fock, out);
+    hessian_impl<2, false>(im, C, 0, shell_atom, thr, hessian, fock, out);
+  else if (im.gga && pol)
+    hessian_impl<1, true>(im, C, n_alpha, shell_atom, thr, hessian, fock, out);
   else if (im.gga)
-    hessian_impl<1>(im, Co, shell_atom, density_threshold, hessian, fock, out);
+    hessian_impl<1, false>(im, C, 0, shell_atom, thr, hessian, fock, out);
+  else if (pol)
+    hessian_impl<0, true>(im, C, n_alpha, shell_atom, thr, hessian, fock, out);
   else
-    hessian_impl<0>(im, Co, shell_atom, density_threshold, hessian, fock, out);
+    hessian_impl<0, false>(im, C, 0, shell_atom, thr, hessian, fock, out);
   return out;
 }
 

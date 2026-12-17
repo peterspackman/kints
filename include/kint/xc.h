@@ -153,7 +153,7 @@ struct XCGradient {
   std::vector<double> energy_density;
 };
 
-// The closed-shell XC energy's nuclear Hessian and potential derivatives
+// The XC energy's nuclear Hessian and potential derivatives
 // (XCPlan::hessian_terms), coordinates X = 3 A + d.
 struct XCHessianTerms {
   // d2 E_xc / dX dY, the partition weights' second derivatives included
@@ -219,9 +219,12 @@ public:
   // points with theirs and the partition weights are differentiated to first
   // order. Points whose density is below density_threshold are dropped.
   // hessian, fock: which of H (and e) and F to form.
+  // n_alpha >= 0: unrestricted (LDA or GGA), the first n_alpha columns of
+  // C_o the alpha orbitals and the rest the beta ones, P^s = C^s C^s^T; F
+  // then has n_alpha + n_beta columns per coordinate, alpha first.
   XCHessianTerms hessian_terms(const Matrix &Co, const std::vector<int> &shell_atom,
-                               double density_threshold, bool hessian = true,
-                               bool fock = true) const;
+                               double density_threshold, bool hessian = true, bool fock = true,
+                               int n_alpha = -1) const;
 
   int nchunks() const;
   // Largest and mean number of basis functions of a chunk.
