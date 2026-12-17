@@ -194,7 +194,7 @@ TEST_CASE("COSX K against exact exchange", "[cosx]") {
       // several densities at once: the same operator on each
       {
         std::vector<Matrix> Ds, Ks;
-        for (int d = 0; d < 3; ++d) {
+        for (int d = 0; d < 6; ++d) {
           Matrix Dd("Dd", D.extent(0), D.extent(1));
           auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, D);
           for (size_t i = 0; i < h.extent(0); ++i)
@@ -204,7 +204,7 @@ TEST_CASE("COSX K against exact exchange", "[cosx]") {
           Ds.push_back(Dd);
         }
         pp.K(Ds, Ks);
-        for (int d = 0; d < 3; ++d) {
+        for (int d = 0; d < 6; ++d) {
           Matrix K1;
           pp.K(Ds[d], K1);
           const double eb = diff(Ks[d], K1);

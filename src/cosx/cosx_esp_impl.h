@@ -9,9 +9,9 @@
 
 namespace kint::detail {
 
-template <int LA, int LB, typename T, bool PURE, PotAlgo ALGO>
-void run_cosx_esp_algo(const CosxEspLaunch &a) {
-  using K = CosxEspKernel<LA, LB, T, PURE, ALGO>;
+template <int LA, int LB, typename T, bool PURE, PotAlgo ALGO, int ND>
+void run_cosx_esp_nd(const CosxEspLaunch &a) {
+  using K = CosxEspKernel<LA, LB, T, PURE, ALGO, ND>;
   K k;
   k.cd = a.cd;
   k.gd = a.gd;
@@ -34,7 +34,6 @@ void run_cosx_esp_algo(const CosxEspLaunch &a) {
   k.g0 = a.g0;
   k.ld = a.ld;
   k.ldf = a.ldf < 0 ? a.ld : a.ldf;
-  k.nd = a.nd;
   k.fstride = a.fstride;
   k.gstride = a.gstride;
   k.thr = a.thr;
@@ -60,6 +59,29 @@ void run_cosx_esp_algo(const CosxEspLaunch &a) {
   Kokkos::parallel_for(
       "kint::cosx::esp",
       Teams<TMAX>(a.nb * k.nseg, team).set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())), k);
+}
+
+// Several F columns (fp32, non-Rys): groups of COSX_ND per integral, then
+// one at a time.
+template <int LA, int LB, typename T, bool PURE, PotAlgo ALGO>
+void run_cosx_esp_algo(const CosxEspLaunch &a) {
+  if constexpr (std::is_same_v<T, float> && ALGO != PotAlgo::Rys) {
+    int d = 0;
+    for (; d + COSX_ND <= a.nd; d += COSX_ND) {
+      CosxEspLaunch b = a;
+      b.F = static_cast<const T *>(a.F) + d * a.fstride;
+      b.G = static_cast<T *>(a.G) + d * a.gstride;
+      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, COSX_ND>(b);
+    }
+    for (; d < a.nd; ++d) {
+      CosxEspLaunch b = a;
+      b.F = static_cast<const T *>(a.F) + d * a.fstride;
+      b.G = static_cast<T *>(a.G) + d * a.gstride;
+      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(b);
+    }
+  } else {
+    run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(a);
+  }
 }
 
 template <int LA, int LB, typename T, bool PURE> void run_cosx_esp(const CosxEspLaunch &a) {

@@ -11,7 +11,7 @@ namespace kint::detail {
 // class (LA, LB) pairs that pass the screen on each batch, the potential
 // integrals by algorithm A. One team per (batch, segment of the pair list);
 // each thread owns a point.
-template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel {
+template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct CosxEspKernel {
   static constexpr int NCA = ncart(LA), NCB = ncart(LB), L = LA + LB;
   static constexpr int NFA = PURE ? 2 * LA + 1 : NCA, NFB = PURE ? 2 * LB + 1 : NCB;
   static constexpr int TILE = 1024;
@@ -35,9 +35,9 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
   const int *order;
   int *work;
   int nslab;
-  // several F columns per integral (see CosxEspLaunch): F_d = F + d fstride
+  // ND F columns per integral (see CosxEspLaunch): F_d = F + d fstride
   // (leading dimension ldf), G_d = G + d gstride
-  int nd{1}, ldf{0};
+  int ldf{0};
   size_t fstride{0}, gstride{0};
 
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
@@ -107,11 +107,25 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
           C[d] = T(pd[d]);
           Cl[d] = T(pd[d] - double(C[d])); // zero in fp64
         }
-        if (nd > 1) {
+        if constexpr (ND > 1) {
+          int cur = -1;
+          T Fa[ND][NFA], Ga[ND][NFA];
           for (int k = 0; k < nkeep; ++k) {
             const PairEntry e = list(k);
-            point_multi(Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl);
+            if (e.fa != cur) {
+              flush_nd(Gs, cur, g, Ga);
+              cur = e.fa;
+#pragma unroll
+              for (int d = 0; d < ND; ++d)
+#pragma unroll
+                for (int i = 0; i < NFA; ++i) {
+                  Fa[d][i] = F[d * fstride + g * (ldf != 0) + ldf * size_t(e.fa + i)];
+                  Ga[d][i] = T(0);
+                }
+            }
+            point_nd(Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl, Fa, Ga);
           }
+          flush_nd(Gs, cur, g, Ga);
           return;
         }
         int cur = -1;
@@ -246,13 +260,22 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
     }
   }
 
-  // The pair's block at point g applied to every F column (OS and MD
-  // classes): G_d[a] += sum_b A_ab F_d[b], and the transpose off the diagonal.
-  KOKKOS_FORCEINLINE_FUNCTION void point_multi(T *G, int fa, int fb, int k0, int k1, int g,
-                                               const T *C, const T *Cl) const {
-    if constexpr (RYS) {
+  KOKKOS_FORCEINLINE_FUNCTION void flush_nd(T *G, int fa, int g, const T (*Ga)[NFA]) const {
+    if (fa < 0)
       return;
-    } else {
+#pragma unroll
+    for (int d = 0; d < ND; ++d)
+#pragma unroll
+      for (int i = 0; i < NFA; ++i)
+        add(&G[d * gstride + g + ld * size_t(fa + i)], Ga[d][i]);
+  }
+
+  // The pair's block at point g applied to ND F columns (OS and MD classes),
+  // the first shell's F and G in registers as in point().
+  KOKKOS_FORCEINLINE_FUNCTION void point_nd(T *G, int fa, int fb, int k0, int k1, int g,
+                                            const T *C, const T *Cl, const T (*Fa)[NFA],
+                                            T (*Ga)[NFA]) const {
+    if constexpr (!RYS) {
       T acc[NCA * NCB] = {};
       for (int k = k0; k < k1; ++k) {
         PrimPair<T> q;
@@ -271,31 +294,25 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
             PURE, [&](int k) { return tmp[k][j]; }, [&](int i, T v) { blk[i][j] = v; });
       const bool off = fa != fb;
       const size_t gf = size_t(g) * (ldf != 0);
-      for (int d = 0; d < nd; ++d) {
-        const T *Fd = F + d * fstride;
-        T *Gd = G + d * gstride;
-        T Fa[NFA], Fb[NFB];
 #pragma unroll
-        for (int i = 0; i < NFA; ++i)
-          Fa[i] = Fd[gf + ldf * size_t(fa + i)];
+      for (int d = 0; d < ND; ++d) {
+        T Fb[NFB];
 #pragma unroll
         for (int j = 0; j < NFB; ++j)
-          Fb[j] = Fd[gf + ldf * size_t(fb + j)];
+          Fb[j] = F[d * fstride + gf + ldf * size_t(fb + j)];
 #pragma unroll
-        for (int i = 0; i < NFA; ++i) {
-          T v = T(0);
+        for (int i = 0; i < NFA; ++i)
 #pragma unroll
           for (int j = 0; j < NFB; ++j)
-            v += blk[i][j] * Fb[j];
-          Gd[g + ld * size_t(fa + i)] += v;
-        }
+            Ga[d][i] += blk[i][j] * Fb[j];
         if (off) {
+          T *Gd = G + d * gstride;
 #pragma unroll
           for (int j = 0; j < NFB; ++j) {
             T v = T(0);
 #pragma unroll
             for (int i = 0; i < NFA; ++i)
-              v += blk[i][j] * Fa[i];
+              v += blk[i][j] * Fa[d][i];
             Gd[g + ld * size_t(fb + j)] += v;
           }
         }

@@ -88,6 +88,13 @@ struct CosxEspLaunch {
   size_t fstride{0}, gstride{0};
 };
 
+// F columns per potential integral in a several-density K
+#if KINT_DEVICE
+constexpr int COSX_ND = 4;
+#else
+constexpr int COSX_ND = 1;
+#endif
+
 // The K screen's histogram: bin i holds the items whose bound b has
 // 4^(i - 32) <= b < 4^(i - 31) (bin 0 also everything smaller, zero
 // included; the last bin everything larger).
