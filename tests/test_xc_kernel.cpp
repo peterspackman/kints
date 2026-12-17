@@ -212,3 +212,118 @@ TEST_CASE("XC kernel against libxc", "[xc][kernel]") {
     CHECK(worst < 1e-9);
   }
 }
+
+namespace {
+
+std::vector<Shell> response_shells(const std::vector<Atom> &atoms) {
+  std::vector<Shell> s;
+  for (const auto &a : atoms) {
+    const auto r = a.r;
+    if (a.Z == 1) {
+      s.push_back(Shell{0, r, {13.0, 1.96, 0.444}, {0.0197, 0.138, 0.478}});
+      s.push_back(Shell{0, r, {0.122}, {0.3}});
+      s.push_back(Shell{1, r, {0.8}, {1.0}});
+    } else {
+      s.push_back(Shell{0, r, {2266.0, 340.0, 77.0, 21.0, 6.6}, {0.0053, 0.039, 0.17, 0.47, 0.43}});
+      s.push_back(Shell{0, r, {0.85, 0.27}, {0.5, 0.6}});
+      s.push_back(Shell{1, r, {17.7, 3.86, 1.05}, {0.043, 0.23, 0.51}});
+      s.push_back(Shell{1, r, {0.27}, {0.6}});
+      s.push_back(Shell{2, r, {1.2}, {1.0}});
+    }
+  }
+  return s;
+}
+
+Matrix upload(const std::vector<double> &h, int r, int c) {
+  Matrix m("m", r, c);
+  Kokkos::deep_copy(m, Kokkos::View<const double **, Kokkos::LayoutLeft, Kokkos::HostSpace,
+                                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h.data(), r, c));
+  return m;
+}
+std::vector<double> download(const Matrix &m) {
+  std::vector<double> h(m.extent(0) * m.extent(1));
+  Kokkos::deep_copy(Kokkos::View<double **, Kokkos::LayoutLeft, Kokkos::HostSpace,
+                                 Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h.data(), m.extent(0),
+                                                                           m.extent(1)),
+                    m);
+  return h;
+}
+
+} // namespace
+
+TEST_CASE("XC response against finite differences of the potential", "[xc][kernel]") {
+  const bool pure = GENERATE(true, false);
+  const std::vector<Atom> atoms = {
+      {8, {0.0, 0.0, 0.22}}, {1, {0.0, 1.43, -0.89}}, {1, {0.1, -1.43, -0.79}}};
+  const Basis basis(response_shells(atoms), pure);
+  const int n = basis.nbf(), no = 5, nd = 3;
+  auto grid = MolecularGrid::cosx(atoms, 2);
+  std::mt19937 rng(11);
+  std::normal_distribution<double> gauss(0, 0.2);
+  std::vector<double> Co(size_t(n) * no), Cx(size_t(n) * no * nd);
+  for (auto &c : Co)
+    c = gauss(rng);
+  for (auto &c : Cx)
+    c = 0.5 * gauss(rng);
+  // D0 + h D1_k
+  auto density = [&](int k, double h) {
+    std::vector<double> D(size_t(n) * n, 0.0);
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j)
+        for (int o = 0; o < no; ++o) {
+          const double ci = Co[i + size_t(n) * o], cj = Co[j + size_t(n) * o];
+          double d = 2.0 * ci * cj;
+          if (k >= 0)
+            d += h * (Cx[i + size_t(n) * (o + no * k)] * cj + ci * Cx[j + size_t(n) * (o + no * k)]);
+          D[i + size_t(n) * j] += d;
+        }
+    return upload(D, n, n);
+  };
+  struct Case {
+    const char *name;
+    std::vector<xc::Component> c;
+  };
+  for (const auto &fc : {Case{"svwn5", {{1, 1.0}, {7, 1.0}}}, Case{"pbe", {{101, 1.0}, {130, 1.0}}},
+                         Case{"b3lyp", {{402, 1.0}}}, Case{"wb97x", {{464, 1.0}}},
+                         Case{"tpss", {{202, 1.0}, {231, 1.0}}},
+                         Case{"r2scan", {{497, 1.0}, {498, 1.0}}}}) {
+    for (auto prec : {XCOptions::Precision::FP64, XCOptions::Precision::FP32}) {
+      const bool fp32 = prec == XCOptions::Precision::FP32;
+      INFO(fc.name << " pure " << pure << (fp32 ? " fp32" : " fp64"));
+      XCOptions o;
+      o.chunk_points = 900;
+      o.basis_threshold = 1e-14;
+      o.precision = prec;
+      XCPlan plan(basis, grid, xc::Functional(fc.c), o);
+      REQUIRE(plan.nchunks() > 1);
+      plan.set_response_orbitals(upload(Co, n, no));
+      Matrix G;
+      plan.response(upload(Cx, n, no * nd), G);
+      const auto g = download(G);
+      XCOptions o64 = o;
+      o64.precision = XCOptions::Precision::FP64;
+      XCPlan ref(basis, grid, xc::Functional(fc.c), o64);
+      const double h = 1e-4;
+      double worst = 0, scale = 0;
+      for (int k = 0; k < nd; ++k) {
+        std::vector<Matrix> Vp, Vm;
+        ref.vxc({density(k, h)}, Vp);
+        ref.vxc({density(k, -h)}, Vm);
+        const auto vp = download(Vp[0]), vm = download(Vm[0]);
+        for (int i = 0; i < n; ++i)
+          for (int oo = 0; oo < no; ++oo) {
+            double fd = 0;
+            for (int j = 0; j < n; ++j)
+              fd += (vp[i + size_t(n) * j] - vm[i + size_t(n) * j]) / (2 * h) *
+                    Co[j + size_t(n) * oo];
+            const double v = g[i + size_t(n) * (oo + no * k)];
+            worst = std::max(worst, std::abs(v - fd));
+            scale = std::max(scale, std::abs(fd));
+          }
+      }
+      std::printf("%s pure %d %s: max |G - fd| %.2e of %.2e\n", fc.name, pure, fp32 ? "fp32" : "fp64",
+                  worst, scale);
+      CHECK(worst < (fp32 ? 1e-5 : 1e-6) * scale);
+    }
+  }
+}

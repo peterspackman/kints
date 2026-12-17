@@ -69,6 +69,11 @@ struct XCPlan::Impl {
   mutable double electrons{0};
   mutable bool used_factors{false};
   std::vector<int> source; // the grid's (caller's) index of each point, chunk order
+  // closed-shell response: the ground state's orbitals, and per point (chunk
+  // order) grad rho0, vsigma and the kernel
+  Matrix r_Co;
+  Kokkos::View<double *, MemSpace> r_grad, r_vsigma, r_v2;
+  mutable Workspace rws;
 
   // workspace sized for FP64 only (no fp32 buffers)
   bool sized_fp64{true};
@@ -787,6 +792,266 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
                 im.used_factors ? ", factored density" : "");
   }
   return E;
+}
+
+void XCPlan::set_response_orbitals(const Matrix &Co) {
+  auto &im = *m_impl;
+  const int nbf = im.ao.nbf(), no = int(Co.extent(1));
+  if (Co.extent(0) != size_t(nbf))
+    throw std::invalid_argument("kint::XCPlan::set_response_orbitals: C_o is not nbf rows");
+  im.r_Co = Matrix(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::xc::response_Co"), nbf,
+                   no);
+  Kokkos::deep_copy(im.r_Co, Co);
+  const int nh = im.func.kernel_size(false);
+  const size_t n = std::max(im.npoints, 1);
+  im.r_grad = Kokkos::View<double *, MemSpace>("kint::xc::response_grad", 3 * n);
+  im.r_vsigma = Kokkos::View<double *, MemSpace>("kint::xc::response_vsigma", n);
+  im.r_v2 = Kokkos::View<double *, MemSpace>("kint::xc::response_v2", size_t(nh) * n);
+  if (im.rws.capacity() == 0)
+    im.rws = Workspace(im.opts.workspace_limit);
+
+  const bool gga = im.gga, mgga = im.mgga;
+  const int nq = gga ? 4 : 1;
+  const auto prec = device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64;
+  const detail::xc::Terms terms = detail::xc::terms_of(im.func.terms());
+  const Basis::Device bs = im.ao.device();
+  const bool pure = im.ao.pure();
+  Matrix C = im.r_Co;
+  for (const auto &c : im.chunks) {
+    Workspace::Frame frame(im.rws);
+    const int np = c.np, nf = c.nf, ldx = nq * np;
+    auto X = im.rws.take<double>(size_t(ldx) * nf);
+    auto L = im.rws.take<double>(size_t(nf) * no);
+    auto Y = im.rws.take<double>(size_t(ldx) * std::max(no, 1));
+    auto rho = im.rws.take<double>(np), sigma = im.rws.take<double>(np),
+         tau = im.rws.take<double>(np), exc = im.rws.take<double>(np),
+         vrho = im.rws.take<double>(np), vsigma = im.rws.take<double>(np),
+         vtau = im.rws.take<double>(np), grad = im.rws.take<double>(3 * size_t(np));
+    const double *cp = im.pts.data() + 4 * size_t(c.g0);
+    const int *fm = im.fmap.data() + c.f0;
+    // D0 = L L^T with L = sqrt(2) C_o
+    double *l = L.data();
+    Kokkos::parallel_for(
+        "kint::xc::response_gather",
+        Kokkos::MDRangePolicy<ExecSpace,
+                              Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
+            {0, 0}, {nf, no}),
+        KOKKOS_LAMBDA(const int i, const int j) {
+          l[i + size_t(nf) * j] = Kokkos::sqrt(2.0) * C(fm[i], j);
+        });
+    auto launch = [&](auto k) {
+      Kokkos::parallel_for(
+          "kint::xc::collocation",
+          Kokkos::MDRangePolicy<ExecSpace,
+                                Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
+              {0, 0}, {np, c.nsh}),
+          k);
+    };
+    if (gga)
+      launch(detail::xc::Collocation<1, double>{bs, pure, cp, im.shell.data() + c.sh0,
+                                                im.first.data() + c.sh0, ldx, size_t(np),
+                                                X.data()});
+    else
+      launch(detail::xc::Collocation<0, double>{bs, pure, cp, im.shell.data() + c.sh0,
+                                                im.first.data() + c.sh0, ldx, size_t(np),
+                                                X.data()});
+    if (no > 0)
+      linalg::gemm(linalg::Op::N, linalg::Op::N, ldx, no, nf, 1.0, X.data(), ldx, L.data(), nf,
+                   0.0, Y.data(), ldx, prec);
+    const detail::xc::DensityOut out{np, 1, rho.data(), sigma.data(), grad.data(), tau.data()};
+    if (mgga)
+      Kokkos::parallel_for("kint::xc::density", Range<>(0, np),
+                           detail::xc::DensityFactored<2, double>{Y.data(), ldx, no, no, out});
+    else if (gga)
+      Kokkos::parallel_for("kint::xc::density", Range<>(0, np),
+                           detail::xc::DensityFactored<1, double>{Y.data(), ldx, no, no, out});
+    else
+      Kokkos::parallel_for("kint::xc::density", Range<>(0, np),
+                           detail::xc::DensityFactored<0, double>{Y.data(), ldx, no, no, out});
+    evaluate_terms(terms, false, im.func.family(), np, rho.data(), sigma.data(), tau.data(),
+                   exc.data(), vrho.data(), vsigma.data(), vtau.data());
+    im.func.kernel(np, false, rho.data(), sigma.data(), tau.data(),
+                   im.r_v2.data() + size_t(nh) * c.g0);
+    if (gga) {
+      const double *gd = grad.data(), *vs = vsigma.data();
+      double *rg = im.r_grad.data() + 3 * size_t(c.g0), *rv = im.r_vsigma.data() + c.g0;
+      Kokkos::parallel_for(
+          "kint::xc::response_ground", Range<>(0, np), KOKKOS_LAMBDA(const int g) {
+            for (int d = 0; d < 3; ++d)
+              rg[3 * g + d] = gd[size_t(d) * np + g];
+            rv[g] = vs[g];
+          });
+    }
+  }
+  ExecSpace().fence();
+}
+
+void XCPlan::response(const Matrix &Cx, Matrix &G) const {
+  const auto &im = *m_impl;
+  const int nbf = im.ao.nbf();
+  const int no = int(im.r_Co.extent(1));
+  if (im.r_Co.extent(0) != size_t(nbf))
+    throw std::logic_error("kint::XCPlan::response: set_response_orbitals first");
+  if (Cx.extent(0) != size_t(nbf) || no == 0 || Cx.extent(1) % no != 0)
+    throw std::invalid_argument("kint::XCPlan::response: Cx is not nbf x nocc nd");
+  const int nd = int(Cx.extent(1)) / no;
+  if (G.extent(0) != size_t(nbf) || G.extent(1) != Cx.extent(1))
+    G = Matrix("kint::xc::response_G", nbf, Cx.extent(1));
+  else
+    Kokkos::deep_copy(G, 0.0);
+  if (nd == 0)
+    return;
+  if (im.opts.precision == XCOptions::Precision::FP64)
+    response_impl<double>(Cx, G);
+  else
+    response_impl<float>(Cx, G);
+}
+
+template <typename T> void XCPlan::response_impl(const Matrix &Cx, Matrix &G) const {
+  const auto &im = *m_impl;
+  const int no = int(im.r_Co.extent(1));
+  const int nd = int(Cx.extent(1)) / no;
+  const bool gga = im.gga, mgga = im.mgga;
+  const int nq = gga ? 4 : 1, nqf = mgga ? 4 : 1;
+  const int K = mgga ? 2 : gga ? 1 : 0;
+  const int NC = K == 0 ? 1 : K == 1 ? 4 : 5;
+  const int nh = im.func.kernel_size(false);
+  const auto prec = device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64;
+  const Basis::Device bs = im.ao.device();
+  const bool pure = im.ao.pure();
+  const Matrix C = im.r_Co;
+  constexpr bool fp32 = std::is_same_v<T, float>;
+  constexpr int kb = 1024; // fp32 products over blocks of points, summed in fp64
+  auto gemm = [&](linalg::Op ta, linalg::Op tb, int m, int n, int k, const T *A, int lda,
+                  const T *B, int ldb, T *Cm, int ldc) {
+    if constexpr (fp32)
+      linalg::gemm(ta, tb, m, n, k, 1.0f, A, lda, B, ldb, 0.0f, Cm, ldc);
+    else
+      linalg::gemm(ta, tb, m, n, k, 1.0, A, lda, B, ldb, 0.0, Cm, ldc, prec);
+  };
+  auto rect = [](int a, int b) {
+    return Kokkos::MDRangePolicy<ExecSpace,
+                                 Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
+        {0, 0}, {a, b});
+  };
+  for (const auto &c : im.chunks) {
+    Workspace::Frame frame(im.rws);
+    const int np = c.np, nf = c.nf, ldx = nq * np, ldf = nqf * np;
+    const double *cp = im.pts.data() + 4 * size_t(c.g0);
+    const int *fm = im.fmap.data() + c.f0;
+    auto X = im.rws.take<T>(size_t(ldx) * nf);
+    auto Col = im.rws.take<T>(size_t(nf) * no);
+    auto Yo = im.rws.take<T>(size_t(ldx) * no);
+    // perturbations per pass: what fits the rest of the workspace
+    const size_t per_k =
+        Workspace::bytes_for<T>(size_t(nf) * no) + Workspace::bytes_for<T>(size_t(ldx) * no) +
+        Workspace::bytes_for<T>(size_t(ldf) * nf) + Workspace::bytes_for<T>(size_t(np) * NC) +
+        Workspace::bytes_for<T>(size_t(nf) * nf) * (fp32 ? 2 : 1) +
+        Workspace::bytes_for<double>(size_t(nf) * nf) + Workspace::bytes_for<T>(size_t(no) * nf);
+    const size_t avail = im.rws.available() > 8 * 4096 ? im.rws.available() - 8 * 4096 : 0;
+    const int nkmax = int(std::min<size_t>(nd, avail / per_k));
+    if (nkmax < 1)
+      throw std::runtime_error("kint::XCPlan::response: workspace too small for a chunk");
+    {
+      T *col = Col.data();
+      Kokkos::parallel_for(
+          "kint::xc::response_gather", rect(nf, no),
+          KOKKOS_LAMBDA(const int i, const int j) { col[i + size_t(nf) * j] = T(C(fm[i], j)); });
+      auto launch = [&](auto k) {
+        Kokkos::parallel_for("kint::xc::collocation", rect(np, c.nsh), k);
+      };
+      if (gga)
+        launch(detail::xc::Collocation<1, T>{bs, pure, cp, im.shell.data() + c.sh0,
+                                             im.first.data() + c.sh0, ldx, size_t(np), X.data()});
+      else
+        launch(detail::xc::Collocation<0, T>{bs, pure, cp, im.shell.data() + c.sh0,
+                                             im.first.data() + c.sh0, ldx, size_t(np), X.data()});
+      gemm(linalg::Op::N, linalg::Op::N, ldx, no, nf, X.data(), ldx, Col.data(), nf, Yo.data(),
+           ldx);
+    }
+    for (int k0 = 0; k0 < nd; k0 += nkmax) {
+      Workspace::Frame group(im.rws);
+      const int nk = std::min(nkmax, nd - k0);
+      auto Cxl = im.rws.take<T>(size_t(nf) * no * nk);
+      auto Yx = im.rws.take<T>(size_t(ldx) * no * nk);
+      auto W = im.rws.take<T>(size_t(ldf) * nf * nk);
+      auto coef = im.rws.take<T>(size_t(np) * NC * nk);
+      auto Vl = im.rws.take<double>(size_t(nf) * nf * nk);
+      auto Vt = im.rws.take<T>(size_t(nf) * nf * nk);
+      auto Gt = im.rws.take<T>(size_t(no) * nf * nk);
+      {
+        T *cx = Cxl.data();
+        const int c0 = k0 * no;
+        Kokkos::parallel_for(
+            "kint::xc::response_gather", rect(nf, no * nk), KOKKOS_LAMBDA(const int i, const int j) {
+              cx[i + size_t(nf) * j] = T(Cx(fm[i], c0 + j));
+            });
+      }
+      gemm(linalg::Op::N, linalg::Op::N, ldx, no * nk, nf, X.data(), ldx, Cxl.data(), nf,
+           Yx.data(), ldx);
+      auto run = [&](auto kk) {
+        constexpr int KK = decltype(kk)::value;
+        Kokkos::parallel_for(
+            "kint::xc::response_coefficients", rect(np, nk),
+            detail::xc::ResponseCoefficients<KK, T>{
+                cp, Yo.data(), Yx.data(), ldx, np, no, im.r_grad.data() + 3 * size_t(c.g0),
+                im.r_vsigma.data() + c.g0, im.r_v2.data() + size_t(nh) * c.g0, coef.data()});
+        Kokkos::parallel_for(
+            "kint::xc::potential", rect(np, nf),
+            detail::xc::Potential<KK, T, T>{X.data(), coef.data(), ldx, np, nf, nk, ldf, W.data()});
+      };
+      if (mgga)
+        run(std::integral_constant<int, 2>{});
+      else if (gga)
+        run(std::integral_constant<int, 1>{});
+      else
+        run(std::integral_constant<int, 0>{});
+      // V1 = X^T W (+ transpose below)
+      double *vl = Vl.data();
+      if constexpr (fp32) {
+        auto Vf = im.rws.take<float>(size_t(nf) * nf * nk);
+        const float *vf = Vf.data();
+        const size_t nv = size_t(nf) * nf * nk;
+        for (int p0 = 0; p0 < ldf; p0 += kb) {
+          const int kn = std::min(kb, ldf - p0);
+          linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * nk, kn, 1.0f, X.data() + p0, ldx,
+                       W.data() + p0, ldf, 0.0f, Vf.data(), nf);
+          const bool first = p0 == 0;
+          Kokkos::parallel_for(
+              "kint::xc::to_double", Range<>(0, nv),
+              KOKKOS_LAMBDA(const size_t i) { vl[i] = (first ? 0.0 : vl[i]) + double(vf[i]); });
+        }
+      } else {
+        linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * nk, ldf, 1.0, X.data(), ldx, W.data(),
+                     ldf, 0.0, Vl.data(), nf, prec);
+      }
+      {
+        T *vt = Vt.data();
+        Kokkos::parallel_for(
+            "kint::xc::response_symmetrise", rect(nf, nf * nk),
+            KOKKOS_LAMBDA(const int i, const int jk) {
+              const int j = jk % nf, k = jk / nf;
+              const size_t b = size_t(nf) * nf * k;
+              vt[b + i + size_t(nf) * j] = T(vl[b + i + size_t(nf) * j] + vl[b + j + size_t(nf) * i]);
+            });
+      }
+      // G_k^T = C_o^T V1_k, all k at once
+      gemm(linalg::Op::T, linalg::Op::N, no, nf * nk, nf, Col.data(), nf, Vt.data(), nf, Gt.data(),
+           no);
+      {
+        const T *gt = Gt.data();
+        Matrix Gm = G;
+        const int c0 = k0 * no;
+        Kokkos::parallel_for(
+            "kint::xc::response_scatter", rect(no, nf * nk),
+            KOKKOS_LAMBDA(const int o, const int ik) {
+              const int i = ik % nf, k = ik / nf;
+              Gm(fm[i], c0 + no * k + o) += double(gt[o + size_t(no) * ik]);
+            });
+      }
+    }
+  }
+  ExecSpace().fence();
 }
 
 XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {

@@ -186,6 +186,18 @@ public:
   // (MolecularGrid::source_index).
   XCGradient gradient(const std::vector<Matrix> &D) const;
 
+  // The XC potential's response in the occupied-orbital form of a closed-
+  // shell CPHF. set_response_orbitals(C_o) (nbf x nocc) fixes the ground
+  // state, D0 = 2 C_o C_o^T, and evaluates the functional's kernel at every
+  // point, kept for later response calls. response(Cx, G): with
+  // Cx = [Cx_0 ... Cx_{nd-1}] (nbf x nocc nd) the perturbed densities
+  // D1_k = Cx_k C_o^T + C_o Cx_k^T, and G_k = V1_k C_o (G nbf x nocc nd,
+  // allocated if not that shape), V1_k the change of V_xc to first order in
+  // D1_k. A VV10 term's response is not included. In the plan's precision:
+  // FP64, or else fp32 products (~1e-7 relative, for iterative solvers).
+  void set_response_orbitals(const Matrix &Co);
+  void response(const Matrix &Cx, Matrix &G) const;
+
   int nchunks() const;
   // Largest and mean number of basis functions of a chunk.
   int max_chunk_functions() const;
@@ -203,6 +215,7 @@ public:
   const Timings &last_timings() const;
 
 private:
+  template <typename T> void response_impl(const Matrix &Cx, Matrix &G) const;
   struct Impl;
   std::unique_ptr<Impl> m_impl;
 };
