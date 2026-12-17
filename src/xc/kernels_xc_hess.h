@@ -325,9 +325,10 @@ template <int K> struct HessKernelLR {
   }
 };
 
-// Function-pair terms: AD = [alpha; delta], DB = [delta; beta] per
-// coordinate (2 n no rows), alpha = w vr psi_a + 2 w vs grad.psi_.a,
-// delta = psi_a, beta = 2 w vs grad.psi_.a
+// Function-pair terms, alpha^T delta + delta^T beta with alpha = w vr psi_a +
+// beta, delta = psi_a, beta = 2 w vs grad.psi_.a: their symmetric part,
+// sym((alpha + beta)^T delta), as AD = alpha + beta and DB = delta per
+// coordinate (n no rows)
 template <int K> struct HessPairs {
   const double *psi, *ws, *grad, *vrho, *vsigma;
   int n, no, np_;
@@ -345,12 +346,9 @@ template <int K> struct HessPairs {
         s += grad[3 * g + i] * psiq(3 + sym3(i, a));
       b = 2.0 * w * vsigma[g] * s;
     }
-    const double al = w * vrho[g] * pa + b;
-    const size_t base = size_t(2) * n * no * X, r = g + size_t(n) * o, h = size_t(n) * no;
-    AD[base + r] = al;
-    AD[base + h + r] = pa;
-    DB[base + r] = pa;
-    DB[base + h + r] = b;
+    const size_t i = size_t(n) * no * X + g + size_t(n) * o;
+    AD[i] = w * vrho[g] * pa + 2.0 * b;
+    DB[i] = pa;
   }
 };
 

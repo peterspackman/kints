@@ -88,7 +88,8 @@ struct HessOut {
   KINT_FN void operator()(const int X, const int Y) const {
     const int I = X / 3, a = X % 3, J = Y / 3, b = Y % 3;
     const int s = detail::xc::sym3(a, b);
-    double v = hb[X + size_t(n3l) * Y];
+    // Hb's symmetric part: the pair terms are formed only up to it
+    double v = 0.5 * (hb[X + size_t(n3l) * Y] + hb[Y + size_t(n3l) * X]);
     if (I == J) {
       for (int P = 0; P < nA; ++P)
         v += sq[(size_t(I) * nA + P) * 6 + s] + sq[(size_t(P) * nA + I) * 6 + s];
@@ -168,8 +169,6 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
   out.F = Matrix("kint::xc::hess_F", nbf, size_t(no) * n3);
   out.e = DV("kint::xc::hess_e", std::max(im.npoints, 1));
 
-  // blocks: whole batches, at most pb points (or one batch)
-  const int pb = std::max(512, im.grid.max_batch_size());
   int maxA = 0;
   for (const auto &c : im.chunks) {
     std::vector<char> seen(natom, 0);
@@ -183,6 +182,14 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
     maxA = std::max(maxA, na);
   }
   const int mf = im.max_nf, m3 = 3 * maxA;
+  // blocks: whole batches, at most pb points (or one batch): 2048, fewer
+  // where the per-point buffers would pass 1 GiB
+  const size_t per_point = size_t(NQ) * mf + size_t(NY) * (no + mf) + size_t(no) * NP * maxA +
+                           size_t(KC) * no * m3 + size_t(mf) * no + size_t(2) * no * m3 +
+                           size_t(2 * KL + 2 * KC) * m3;
+  const int pb = std::max(
+      int(std::clamp<size_t>((size_t(1) << 30) / (sizeof(double) * per_point), 512, 2048)),
+      im.grid.max_batch_size());
   auto dv = [](const char *name, size_t n) { return DV(name, std::max<size_t>(n, 1)); };
   const size_t P = size_t(pb);
   DV Xc = dv("xch_X", NQ * P * mf), Col = dv("xch_C", size_t(mf) * no),
@@ -202,8 +209,8 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
      Fl = want_f ? dv("xch_Fl", size_t(mf) * no * m3) : DV(),
      Fw = want_f ? dv("xch_Fw", size_t(mf) * no * n3) : DV();
   DV Lm = want_h ? dv("xch_L", P * KL * m3) : DV(), Rm = want_h ? dv("xch_Rm", P * KL * m3) : DV(),
-     Fb = want_h ? dv("xch_Fb", P * m3) : DV(), AD = want_h ? dv("xch_AD", 2 * P * no * m3) : DV(),
-     DB = want_h ? dv("xch_DB", 2 * P * no * m3) : DV(), qf = want_h ? dv("xch_q", P * 6 * maxA) : DV(),
+     Fb = want_h ? dv("xch_Fb", P * m3) : DV(), AD = want_h ? dv("xch_AD", P * no * m3) : DV(),
+     DB = want_h ? dv("xch_DB", P * no * m3) : DV(), qf = want_h ? dv("xch_q", P * 6 * maxA) : DV(),
      Sq = want_h ? dv("xch_Sq", size_t(maxA) * maxA * 6) : DV(),
      Hb = want_h ? dv("xch_Hb", size_t(m3) * m3) : DV(), Cr = want_h ? dv("xch_Cr", size_t(n3) * m3) : DV();
   const Matrix C = Co;
@@ -404,12 +411,12 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
                              detail::xc::HessPairs<K>{psi.data(), ws.data(), grad.data(),
                                                       vrho.data(), vsigma.data(), n, no, NP,
                                                       AD.data(), DB.data()});
-        Kokkos::parallel_for("kint::xc::hess_project_ad", rect(n, 2 * no),
-                             detail::xc::HessLocalProject{AD.data(), d_pl.data(), n, 2 * no, nA});
-        Kokkos::parallel_for("kint::xc::hess_project_db", rect(n, 2 * no),
-                             detail::xc::HessLocalProject{DB.data(), d_pl.data(), n, 2 * no, nA});
-        gemm(Op::T, Op::N, n3l, n3l, 2 * n * no, 4.0, AD.data(), 2 * n * no, DB.data(), 2 * n * no,
-             1.0, Hb.data(), n3l);
+        Kokkos::parallel_for("kint::xc::hess_project_ad", rect(n, no),
+                             detail::xc::HessLocalProject{AD.data(), d_pl.data(), n, no, nA});
+        Kokkos::parallel_for("kint::xc::hess_project_db", rect(n, no),
+                             detail::xc::HessLocalProject{DB.data(), d_pl.data(), n, no, nA});
+        gemm(Op::T, Op::N, n3l, n3l, n * no, 4.0, AD.data(), n * no, DB.data(), n * no, 1.0,
+             Hb.data(), n3l);
         lap(7);
         // both derivatives on one function: Xt = [phi; grad phi] D
         gemm(Op::N, Op::T, ldy, nf, no, 2.0, Yo.data(), ldy, Col.data(), nf, 0.0, Xt.data(), ldy);
