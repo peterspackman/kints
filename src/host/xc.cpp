@@ -136,15 +136,15 @@ double XC::gradient(const std::vector<const double *> &D, double *function_terms
 
 double XC::electrons() const { return m_impl->plan->last_electrons(); }
 
-void XC::set_response_orbitals(const double *Co, int nocc, bool fp32) {
+void XC::set_response_orbitals(const double *Co, int nocc, bool fp32, int n_alpha) {
   auto &im = *m_impl;
   const int n = im.ao.nbf();
   kint::Matrix C(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::Co"), n, nocc);
   if (nocc > 0)
     Kokkos::deep_copy(C, ConstHostMatrix(Co, n, nocc));
   im.nocc = nocc;
-  im.plan->set_response_orbitals(C, fp32 ? kint::XCOptions::Precision::FP32
-                                         : kint::XCOptions::Precision::FP64);
+  im.plan->set_response_orbitals(
+      C, fp32 ? kint::XCOptions::Precision::FP32 : kint::XCOptions::Precision::FP64, n_alpha);
 }
 
 void XC::hessian_terms(const double *Co, int nocc, double density_threshold, double *H,

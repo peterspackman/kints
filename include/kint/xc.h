@@ -208,8 +208,13 @@ public:
   // D1_k. A VV10 term's response is not included. Precision: of the
   // response calls, FP64 or else fp32 products (~1e-7 relative, for
   // iterative solvers), independent of the plan's.
+  // n_alpha >= 0: unrestricted, the first n_alpha columns of C_o the alpha
+  // orbitals and the rest the beta ones, D0^s = C^s C^s^T; each Cx_k has the
+  // same columns, D1_k^s = Cx_k^s C^s^T + C^s Cx_k^s^T, and G_k's columns
+  // are V1_k^s C^s.
   void set_response_orbitals(const Matrix &Co,
-                             XCOptions::Precision precision = XCOptions::Precision::FP64);
+                             XCOptions::Precision precision = XCOptions::Precision::FP64,
+                             int n_alpha = -1);
   void response(const Matrix &Cx, Matrix &G) const;
 
   // The XC energy's nuclear Hessian terms and the potential's nuclear

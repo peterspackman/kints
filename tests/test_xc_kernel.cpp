@@ -324,3 +324,76 @@ TEST_CASE("XC response against finite differences of the potential", "[xc][kerne
     }
   }
 }
+
+TEST_CASE("Unrestricted XC response against finite differences of the potential",
+          "[xc][kernel]") {
+  const std::vector<Atom> atoms = {
+      {8, {0.0, 0.0, 0.22}}, {1, {0.0, 1.43, -0.89}}, {1, {0.1, -1.43, -0.79}}};
+  const Basis basis(response_shells(atoms), true);
+  const int n = basis.nbf(), na = 3, no = 5, nd = 2;
+  auto grid = MolecularGrid::cosx(atoms, 2);
+  std::mt19937 rng(13);
+  std::normal_distribution<double> gauss(0, 0.2);
+  std::vector<double> Co(size_t(n) * no), Cx(size_t(n) * no * nd);
+  for (auto &c : Co)
+    c = gauss(rng);
+  for (auto &c : Cx)
+    c = 0.5 * gauss(rng);
+  // spin s's density D0^s + h D1_k^s over its columns
+  auto density = [&](int s, int k, double h) {
+    const int o0 = s == 0 ? 0 : na, o1 = s == 0 ? na : no;
+    std::vector<double> D(size_t(n) * n, 0.0);
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j)
+        for (int o = o0; o < o1; ++o) {
+          const double ci = Co[i + size_t(n) * o], cj = Co[j + size_t(n) * o];
+          D[i + size_t(n) * j] +=
+              ci * cj + h * (Cx[i + size_t(n) * (o + no * k)] * cj +
+                             ci * Cx[j + size_t(n) * (o + no * k)]);
+        }
+    return upload(D, n, n);
+  };
+  struct Case {
+    const char *name;
+    std::vector<xc::Component> c;
+  };
+  for (const auto &fc : {Case{"svwn5", {{1, 1.0}, {7, 1.0}}}, Case{"pbe", {{101, 1.0}, {130, 1.0}}},
+                         Case{"b3lyp", {{402, 1.0}}}, Case{"tpss", {{202, 1.0}, {231, 1.0}}},
+                         Case{"r2scan", {{497, 1.0}, {498, 1.0}}}}) {
+    for (auto prec : {XCOptions::Precision::FP64, XCOptions::Precision::FP32}) {
+      const bool fp32 = prec == XCOptions::Precision::FP32;
+      INFO(fc.name << (fp32 ? " fp32" : " fp64"));
+      XCOptions o;
+      o.chunk_points = 900;
+      o.basis_threshold = 1e-14;
+      XCPlan plan(basis, grid, xc::Functional(fc.c), o);
+      plan.set_response_orbitals(upload(Co, n, no), prec, na);
+      Matrix G;
+      plan.response(upload(Cx, n, no * nd), G);
+      const auto g = download(G);
+      const double h = 1e-4;
+      double worst = 0, scale = 0;
+      for (int k = 0; k < nd; ++k) {
+        std::vector<Matrix> Vp, Vm;
+        plan.vxc({density(0, k, h), density(1, k, h)}, Vp);
+        plan.vxc({density(0, k, -h), density(1, k, -h)}, Vm);
+        for (int s = 0; s < 2; ++s) {
+          const auto vp = download(Vp[s]), vm = download(Vm[s]);
+          for (int i = 0; i < n; ++i)
+            for (int oo = s == 0 ? 0 : na; oo < (s == 0 ? na : no); ++oo) {
+              double fd = 0;
+              for (int j = 0; j < n; ++j)
+                fd += (vp[i + size_t(n) * j] - vm[i + size_t(n) * j]) / (2 * h) *
+                      Co[j + size_t(n) * oo];
+              const double v = g[i + size_t(n) * (oo + no * k)];
+              worst = std::max(worst, std::abs(v - fd));
+              scale = std::max(scale, std::abs(fd));
+            }
+        }
+      }
+      std::printf("unrestricted %s %s: max |G - fd| %.2e of %.2e\n", fc.name,
+                  fp32 ? "fp32" : "fp64", worst, scale);
+      CHECK(worst < (fp32 ? 1e-5 : 1e-6) * scale);
+    }
+  }
+}

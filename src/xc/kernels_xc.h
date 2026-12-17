@@ -464,6 +464,97 @@ template <int K, typename T> struct ResponseCoefficients {
   }
 };
 
+// The unrestricted response's coefficients, as ResponseCoefficients per
+// spin: with Yo's and each perturbation's columns alpha [0, na) and beta
+// [na, no), rho1^s = 2 sum_(i in s) Yo_i Yx_i, grad rho1^s = 2 sum (dYo_i
+// Yx_i + Yo_i dYx_i) and tau1^s = sum dYo_i . dYx_i; the polarized kernel H
+// over (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b) gives
+// v1 = H u from their first-order changes u, and
+//   coef^s = (w v1_rho^s / 2, w dV^s, w v1_tau^s / 4),
+//   dV^s = 2 (v1_sigma_ss grad rho^s + vsigma_ss grad rho1^s)
+//          + v1_sigma_ab grad rho^s' + vsigma_ab grad rho1^s',
+// block s nk + k of PotentialCoefficients' layout. Ground state per point:
+// grad0[3 (2 g + s) + d], vsigma[3 g + c], v2[NH g + j].
+template <int K, typename T> struct ResponseCoefficientsPol {
+  static constexpr int NC = PotentialShape<K>::NC, MU = K == 0 ? 2 : K == 1 ? 5 : 7,
+                       NH = MU * (MU + 1) / 2;
+  const double *pts;
+  const T *Yo, *Yx;
+  int ldy, np, no, na, nk;
+  const double *grad0, *vsigma, *v2;
+  T *coef;
+
+  KINT_FN void operator()(const int g, const int k) const {
+    const T *yo = Yo + g, *yx = Yx + g + size_t(ldy) * no * k;
+    double r[2] = {0, 0}, gr[2][3] = {{0, 0, 0}, {0, 0, 0}}, t[2] = {0, 0};
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const int i0 = s == 0 ? 0 : na, i1 = s == 0 ? na : no;
+      for (int i = i0; i < i1; ++i) {
+        const size_t o = size_t(ldy) * i;
+        const double a = yo[o], b = yx[o];
+        r[s] += a * b;
+        if constexpr (K >= 1)
+#pragma unroll
+          for (int d = 0; d < 3; ++d) {
+            const double da = yo[o + size_t(1 + d) * np], db = yx[o + size_t(1 + d) * np];
+            gr[s][d] += da * b + a * db;
+            if constexpr (K == 2)
+              t[s] += da * db;
+          }
+      }
+    }
+    const double *g0 = grad0 + 6 * size_t(g);
+    double u[MU], v1[MU];
+    u[0] = 2.0 * r[0];
+    u[1] = 2.0 * r[1];
+    if constexpr (K >= 1) {
+      double aa = 0, ab = 0, bb = 0;
+#pragma unroll
+      for (int d = 0; d < 3; ++d) {
+        const double g1a = 2.0 * gr[0][d], g1b = 2.0 * gr[1][d];
+        aa += 2.0 * g0[d] * g1a;
+        ab += g0[d] * g1b + g0[3 + d] * g1a;
+        bb += 2.0 * g0[3 + d] * g1b;
+      }
+      u[2] = aa;
+      u[3] = ab;
+      u[4] = bb;
+    }
+    if constexpr (K == 2) {
+      u[5] = t[0];
+      u[6] = t[1];
+    }
+    const double *h = v2 + size_t(NH) * g;
+#pragma unroll
+    for (int a = 0; a < MU; ++a)
+      v1[a] = 0.0;
+    for (int a = 0, q = 0; a < MU; ++a)
+      for (int b = a; b < MU; ++b, ++q) {
+        v1[a] += h[q] * u[b];
+        if (b != a)
+          v1[b] += h[q] * u[a];
+      }
+    const double w = pts[4 * g + 3];
+    const double *vs = vsigma + 3 * size_t(g);
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      T *c = coef + size_t(NC) * (size_t(s) * nk + k) * np + g;
+      c[0] = T(0.5 * w * v1[s]);
+      if constexpr (K >= 1)
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+          const int o = 1 - s;
+          c[size_t(1 + d) * np] =
+              T(w * (2.0 * (v1[2 + 2 * s] * g0[3 * s + d] + vs[2 * s] * 2.0 * gr[s][d]) +
+                     v1[3] * g0[3 * o + d] + vs[1] * 2.0 * gr[o][d]));
+        }
+      if constexpr (K == 2)
+        c[size_t(4) * np] = T(0.25 * w * v1[5 + s]);
+    }
+  }
+};
+
 // The XC gradient's per point and function terms (summed over spins),
 //   c_k(g, mu) = d_k phi_mu B_mu + (d_k phi_mu vr + sum_j d_kj phi_mu f_j) F_mu
 //                + vt sum_j d_kj phi_mu G_j,mu

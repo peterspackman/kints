@@ -50,6 +50,7 @@ struct XCPlan::Impl {
   // closed-shell response: the ground state's orbitals, and per point (chunk
   // order) grad rho0, vsigma and the kernel
   Matrix r_Co;
+  int r_na{-1}; // unrestricted: the alpha columns of r_Co
   XCOptions::Precision r_prec{XCOptions::Precision::FP64};
   Kokkos::View<double *, MemSpace> r_grad, r_vsigma, r_v2;
   mutable Workspace rws;
