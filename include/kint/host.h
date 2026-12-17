@@ -273,6 +273,10 @@ public:
     // The potential's GEMM, and VV10's pair sums, in fp32 (density,
     // functional and energy fp64).
     bool mixed{false};
+    // The density's GEMM in fp32 as well (XCOptions::Precision::FP32): the
+    // energy carries ~1e-7 relative error, for SCF iterations whose final
+    // energy comes from energy_fp64.
+    bool fp32_density{false};
     // VV10 nonlocal correlation (kint::xc::NonLocal; b = 0: none), added to
     // the components: with no components, the nonlocal term alone.
     double vv10_b{0.0}, vv10_C{0.0};
@@ -302,6 +306,9 @@ public:
   // energy_density npoints, points in the constructor's order.
   double gradient(const std::vector<const double *> &D, double *function_terms, double *point_terms,
                   double *energy_density) const;
+  // E_xc of the same densities as vxc with every product in fp64 (V is
+  // formed and discarded).
+  double energy_fp64(const std::vector<const double *> &D) const;
   // Electrons the grid integrates in the last density.
   double electrons() const;
 

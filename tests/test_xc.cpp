@@ -738,6 +738,23 @@ TEST_CASE("XC energy and potential against a host quadrature", "[xc]") {
                 verr(Vh));
     CHECK(std::abs(E - Eref) <= 1e-9 * std::abs(Eref));
     CHECK(verr(Vh) <= 1e-5);
+    // the density's product in fp32 too, then the same plan in fp64
+    o.precision = XCOptions::Precision::FP32;
+    run(o, E, Vh);
+    std::printf("%-16s   fp32: dE %.1e, V rel %.1e\n", fn.name.c_str(), std::abs(E - Eref),
+                verr(Vh));
+    CHECK(std::abs(E - Eref) <= 1e-6 * std::abs(Eref));
+    CHECK(verr(Vh) <= 1e-5);
+    {
+      XCOptions of = o;
+      of.chunk_points = 700;
+      XCPlan plan(ao, grid, f, of);
+      std::vector<Matrix> V;
+      plan.set_precision(XCOptions::Precision::FP64);
+      CHECK(std::abs(plan.vxc(D, V) - Eref) <= 1e-9 * std::abs(Eref));
+      XCPlan plan64(ao, grid, f, XCOptions{});
+      CHECK_THROWS(plan64.set_precision(XCOptions::Precision::FP32));
+    }
   }
 }
 

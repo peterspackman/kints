@@ -114,8 +114,11 @@ struct XCOptions {
   // accurate (emulated with integer tensor cores where native fp64 is slow).
   // Mixed forms V's product in fp32: V carries ~1e-7 relative error, which
   // moves the SCF solution and hence its energy only to second order; the
-  // density, functional and energy stay fp64.
-  enum class Precision { FP64, Mixed } precision{Precision::FP64};
+  // density, functional and energy stay fp64. FP32 forms the density's
+  // product F = phi D in fp32 as well (functional, sums and energy fp64):
+  // the energy then carries ~1e-7 relative error at a given density, for
+  // SCF iterations whose final energy is evaluated in FP64.
+  enum class Precision { FP64, Mixed, FP32 } precision{Precision::FP64};
   // Densities given with factors D = L L^T (XCPlan::vxc): Auto forms them
   // from Y = [phi; grad phi] L in the chunks where that is fewer flops than
   // F = phi D (for a meta-GGA, [phi; grad phi] D), except for an LDA or GGA
@@ -159,6 +162,12 @@ public:
   // the device and ignored when they do not reproduce it.
   double vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
              const std::vector<Matrix> &L) const;
+
+  // The precision of later calls (XCOptions::precision). The workspace is
+  // sized at construction, so a plan made with FP64 stays FP64 (throws);
+  // the others switch freely, e.g. to FP64 for a final energy.
+  void set_precision(XCOptions::Precision p);
+  XCOptions::Precision precision() const;
 
   // E_xc and its nuclear gradient's parts for the same densities as vxc
   // (LDA, GGA and meta-GGA). Point quantities are in the grid's caller order

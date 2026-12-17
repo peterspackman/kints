@@ -68,6 +68,8 @@ struct XCPlan::Impl {
   mutable bool used_factors{false};
   std::vector<int> source; // the grid's (caller's) index of each point, chunk order
 
+  // workspace sized for FP64 only (no fp32 buffers)
+  bool sized_fp64{true};
   size_t chunk_bytes(int np, int nf, int ns) const {
     const int nq = gga ? 4 : 1, nqf = mgga ? 4 : 1;
     const size_t pf = size_t(np) * nf;
@@ -75,7 +77,7 @@ struct XCPlan::Impl {
                2 * Workspace::bytes_for<double>(pf * nqf * ns) +        // F, W
                2 * Workspace::bytes_for<double>(size_t(nf) * nf * ns) + // D_loc, V_loc
                Workspace::bytes_for<double>(size_t(np) * (3 * ns + 3 + 1 + ns + 3 + 3 * ns));
-    if (opts.precision == XCOptions::Precision::Mixed)
+    if (opts.precision != XCOptions::Precision::FP64)
       b += Workspace::bytes_for<float>(pf * nqf * (1 + ns)) +
            Workspace::bytes_for<float>(size_t(nf) * nf * ns);
     return b + 4096;
@@ -88,6 +90,7 @@ XCPlan::XCPlan(const Basis &ao, const MolecularGrid &grid, const xc::Functional 
   im.ao = ao;
   im.func = f;
   im.opts = opts;
+  im.sized_fp64 = opts.precision == XCOptions::Precision::FP64;
   im.gga = f.family() != xc::Family::LDA;
   im.mgga = f.family() == xc::Family::MGGA;
   im.npoints = grid.npoints();
@@ -243,6 +246,14 @@ XCPlan::~XCPlan() = default;
 XCPlan::XCPlan(XCPlan &&) noexcept = default;
 XCPlan &XCPlan::operator=(XCPlan &&) noexcept = default;
 int XCPlan::nchunks() const { return int(m_impl->chunks.size()); }
+
+void XCPlan::set_precision(XCOptions::Precision p) {
+  if (m_impl->sized_fp64 && p != XCOptions::Precision::FP64)
+    throw std::invalid_argument("kint::XCPlan: made for FP64, its workspace has no fp32 buffers");
+  m_impl->opts.precision = p;
+}
+
+XCOptions::Precision XCPlan::precision() const { return m_impl->opts.precision; }
 int XCPlan::max_chunk_functions() const { return m_impl->max_nf; }
 double XCPlan::mean_chunk_functions() const {
   const auto &c = m_impl->chunks;
@@ -344,7 +355,7 @@ template <typename Impl> void nonlocal_terms(const Impl &im) {
     else
       run(r, std::false_type{});
   };
-  if (im.opts.precision == XCOptions::Precision::Mixed)
+  if (im.opts.precision != XCOptions::Precision::FP64)
     by_grad(float{});
   else
     by_grad(double{});
@@ -411,7 +422,8 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
       Kokkos::deep_copy(V[s], 0.0);
   }
   const bool gga = im.gga, mgga = im.mgga;
-  const bool mixed = im.opts.precision == XCOptions::Precision::Mixed;
+  const bool mixed = im.opts.precision != XCOptions::Precision::FP64;
+  const bool fp32_density = im.opts.precision == XCOptions::Precision::FP32;
   const bool pol = ns == 2;
   const auto prec = device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64;
   const int nq = gga ? 4 : 1, nqf = mgga ? 4 : 1;
@@ -534,7 +546,28 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
       if (use_l)
         linalg::gemm(linalg::Op::N, linalg::Op::N, ldx, R, nf, 1.0, X.data(), ldx, Dl.data(), nf,
                      0.0, F.data(), ldx, prec);
-      else
+      else if (fp32_density) {
+        // in the potential's fp32 buffers, free until it runs
+        Workspace::Frame f32(im.ws);
+        auto Xf = im.ws.take<float>(pf * nqf);
+        auto Df = im.ws.take<float>(size_t(nf) * nf * ns);
+        auto Ff = im.ws.take<float>(pf * nqf * ns);
+        const double *x = X.data(), *d = Dl.data();
+        float *xf = Xf.data(), *df = Df.data();
+        Kokkos::parallel_for(
+            "kint::xc::to_float", Range<>(0, pf * nqf),
+            KOKKOS_LAMBDA(const size_t i) { xf[i] = float(x[i % ldf + size_t(ldx) * (i / ldf)]); });
+        Kokkos::parallel_for(
+            "kint::xc::to_float", Range<>(0, size_t(nf) * nf * ns),
+            KOKKOS_LAMBDA(const size_t i) { df[i] = float(d[i]); });
+        linalg::gemm(linalg::Op::N, linalg::Op::N, ldf, nf * ns, nf, 1.0f, xf, ldf, df, nf, 0.0f,
+                     Ff.data(), ldf);
+        const float *ff = Ff.data();
+        double *fd = F.data();
+        Kokkos::parallel_for(
+            "kint::xc::to_double", Range<>(0, pf * nqf * ns),
+            KOKKOS_LAMBDA(const size_t i) { fd[i] = double(ff[i]); });
+      } else
         linalg::gemm(linalg::Op::N, linalg::Op::N, ldf, nf * ns, nf, 1.0, X.data(), ldx, Dl.data(),
                      nf, 0.0, F.data(), ldf, prec);
       lap(im.t.products);
@@ -720,11 +753,17 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
   const auto &im = *m_impl;
   const int ns = int(D.size());
   if (im.nl && (ns == 1 || ns == 2)) {
-    // the nonlocal term's point data and its explicit gradient terms
+    // the nonlocal term's point data and its explicit gradient terms, from
+    // an fp64 density
+    auto &opts = m_impl->opts;
+    const auto p = opts.precision;
+    if (p == XCOptions::Precision::FP32)
+      opts.precision = XCOptions::Precision::Mixed;
     std::vector<Matrix> Vt;
     im.nl_grad = true;
     vxc(D, Vt);
     im.nl_grad = false;
+    opts.precision = p;
   }
   if (ns != 1 && ns != 2)
     throw std::invalid_argument("kint::XCPlan::gradient: one or two densities");

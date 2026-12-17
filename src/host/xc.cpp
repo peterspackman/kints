@@ -22,6 +22,16 @@ struct XC::Impl {
   kint::MolecularGrid grid;
   std::unique_ptr<kint::XCPlan> plan;
   mutable std::vector<kint::Matrix> D, V, L;
+  // Copies the host densities (n x n each) into D.
+  void upload(const std::vector<const double *> &Dh) const {
+    const int n = ao.nbf(), ns = int(Dh.size());
+    D.resize(ns);
+    for (int s = 0; s < ns; ++s) {
+      if (D[s].extent(0) != size_t(n))
+        D[s] = kint::Matrix(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::D"), n, n);
+      Kokkos::deep_copy(D[s], ConstHostMatrix(Dh[s], n, n));
+    }
+  }
 };
 
 bool XC::supported(const std::vector<std::pair<int, double>> &c) {
@@ -45,8 +55,9 @@ XC::XC(const std::vector<Shell> &ao, bool pure, const std::vector<Atom> &atoms,
   kint::XCOptions o;
   o.basis_threshold = settings.basis_threshold;
   o.chunk_points = settings.chunk_points;
-  o.precision =
-      settings.mixed ? kint::XCOptions::Precision::Mixed : kint::XCOptions::Precision::FP64;
+  o.precision = settings.fp32_density ? kint::XCOptions::Precision::FP32
+                : settings.mixed      ? kint::XCOptions::Precision::Mixed
+                                      : kint::XCOptions::Precision::FP64;
   o.workspace_limit = settings.workspace_limit;
   kint::xc::Functional f(components(comps));
   if (settings.vv10_b > 0)
@@ -76,30 +87,29 @@ double XC::vxc(const std::vector<const double *> &D, const std::vector<double *>
       Kokkos::deep_copy(im.L[s], ConstHostMatrix(L[s].first, n, r));
   }
   const int n = im.ao.nbf(), ns = int(D.size());
-  im.D.resize(ns);
-  for (int s = 0; s < ns; ++s) {
-    if (im.D[s].extent(0) != size_t(n))
-      im.D[s] =
-          kint::Matrix(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::D"), n, n);
-    Kokkos::deep_copy(im.D[s], ConstHostMatrix(D[s], n, n));
-  }
+  im.upload(D);
   const double E = im.plan->vxc(im.D, im.V, im.L);
   for (int s = 0; s < ns; ++s)
     Kokkos::deep_copy(HostMatrix(V[s], n, n), im.V[s]);
   return E;
 }
 
+double XC::energy_fp64(const std::vector<const double *> &D) const {
+  auto &im = *m_impl;
+  im.upload(D);
+  struct Restore {
+    kint::XCPlan &plan;
+    kint::XCOptions::Precision p;
+    ~Restore() { plan.set_precision(p); }
+  } restore{*im.plan, im.plan->precision()};
+  im.plan->set_precision(kint::XCOptions::Precision::FP64);
+  return im.plan->vxc(im.D, im.V);
+}
+
 double XC::gradient(const std::vector<const double *> &D, double *function_terms,
                     double *point_terms, double *energy_density) const {
   auto &im = *m_impl;
-  const int n = im.ao.nbf(), ns = int(D.size());
-  im.D.resize(ns);
-  for (int s = 0; s < ns; ++s) {
-    if (im.D[s].extent(0) != size_t(n))
-      im.D[s] =
-          kint::Matrix(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::D"), n, n);
-    Kokkos::deep_copy(im.D[s], ConstHostMatrix(D[s], n, n));
-  }
+  im.upload(D);
   const auto g = im.plan->gradient(im.D);
   std::copy(g.function_terms.begin(), g.function_terms.end(), function_terms);
   std::copy(g.point_terms.begin(), g.point_terms.end(), point_terms);

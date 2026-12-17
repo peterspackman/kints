@@ -1,4 +1,4 @@
-// kint_xc_bench <molecule> <basis> <grid> [--chunk N] [--reps N] [--mixed] [--grad]
+// kint_xc_bench <molecule> <basis> <grid> [--chunk N] [--reps N] [--mixed] [--fp32] [--grad]
 //   [--stats] [--factors] [--func id[,id...]]
 // XC (B3LYP unless --func) energy and potential timings on a grid file of x, y, z, w
 // (doubles) and the point's atom (int) per point, for a density from random
@@ -26,6 +26,8 @@ int main(int argc, char **argv) {
       reps = std::atoi(argv[++i]);
     else if (a == "--mixed")
       o.precision = XCOptions::Precision::Mixed;
+    else if (a == "--fp32")
+      o.precision = XCOptions::Precision::FP32;
     else if (a == "--grad")
       grad = true;
     else if (a == "--stats")

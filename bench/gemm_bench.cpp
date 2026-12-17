@@ -81,6 +81,8 @@ int main(int argc, char **argv) {
       // DF K as DFPlan runs it (paxlovid def2-tzvp: nbf 1277, nocc 132, 67 aux a batch)
       {"DF K X = C^T T", Op::T, Op::N, 132, 1277 * 67, 1277},
       {"DF K K = X^T X", Op::T, Op::N, 1277, 1277, 132 * 67},
+      // XC density F = X D per chunk (paxlovid def2-tzvp: ~6060 points, 1253 functions)
+      {"XC F = X D", Op::N, Op::N, 6062, 1253, 1253},
   };
   std::printf("%-36s %10s %10s %10s  (TFLOP/s)\n", "shape", "fp64", "emul64", "fp32");
   for (auto &s : shapes)
@@ -90,7 +92,7 @@ int main(int argc, char **argv) {
                 run<float>(s.ta, s.tb, s.m, s.n, s.k, linalg::Precision::FP64, 3));
   std::printf("\nOzaki-II (full / prepared operands), TFLOP/s-equivalent\n");
   for (auto &s : shapes)
-    for (int nmod : {12, 14, 16}) {
+    for (int nmod : {8, 10, 12, 14, 16}) {
       auto [f, p] = run_ozaki(s.ta, s.tb, s.m, s.n, s.k, nmod, 3);
       std::printf("%-36s nmod %2d (%2d bits) %8.2f %8.2f\n", s.name, nmod,
                   ozaki::bits_for(nmod, s.k), f, p);
