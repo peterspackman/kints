@@ -124,12 +124,18 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
   constexpr int KC = K == 0 ? 1 : 4;     // per coordinate components of D1, R
   constexpr int NP = K == 0 ? 3 : 9;     // psi per atom
   constexpr int KL = K == 0 ? 1 : 5;     // kernel terms' rows
+  // The Hessian's products are native fp64: their factors carry the
+  // functional's kernel, whose range at low densities emulation does not
+  // keep; their outputs are small.
   const auto prec = device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64;
-  auto gemm = [&](Op ta, Op tb, int m, int n, int k, double alpha, const double *A, int lda,
-                  const double *B, int ldb, double beta, double *C, int ldc) {
+  auto gemm_p = [&](linalg::Precision pr, Op ta, Op tb, int m, int n, int k, double alpha,
+                    const double *A, int lda, const double *B, int ldb, double beta, double *C,
+                    int ldc) {
     if (m > 0 && n > 0 && k > 0)
-      linalg::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc, prec);
+      linalg::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc, pr);
   };
+  auto gemm = [&](auto... a) { gemm_p(prec, a...); };
+  auto gemm64 = [&](auto... a) { gemm_p(linalg::Precision::FP64, a...); };
   const int nbf = im.ao.nbf(), no = int(Co.extent(1));
   const auto &gd = im.grid.device();
   const int natom = int(gd.atoms.extent(0)), n3 = 3 * natom;
@@ -367,7 +373,7 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
                              detail::xc::HessKernelLR<K>{D1p.data(), ws.data(), grad.data(),
                                                          vrho.data(), vsigma.data(), v2.data(), n,
                                                          Lm.data(), Rm.data(), Fb.data()});
-        gemm(Op::T, Op::N, n3l, n3l, KL * n, 1.0, Lm.data(), KL * n, Rm.data(), KL * n, 1.0,
+        gemm64(Op::T, Op::N, n3l, n3l, KL * n, 1.0, Lm.data(), KL * n, Rm.data(), KL * n, 1.0,
              Hb.data(), n3l);
         Kokkos::parallel_for("kint::xc::hess_pairs", rect(n, no * n3l),
                              detail::xc::HessPairs<K>{psi.data(), ws.data(), grad.data(),
@@ -377,7 +383,7 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
                              detail::xc::HessLocalProject{AD.data(), d_pl.data(), n, 2 * no, nA});
         Kokkos::parallel_for("kint::xc::hess_project_db", rect(n, 2 * no),
                              detail::xc::HessLocalProject{DB.data(), d_pl.data(), n, 2 * no, nA});
-        gemm(Op::T, Op::N, n3l, n3l, 2 * n * no, 4.0, AD.data(), 2 * n * no, DB.data(), 2 * n * no,
+        gemm64(Op::T, Op::N, n3l, n3l, 2 * n * no, 4.0, AD.data(), 2 * n * no, DB.data(), 2 * n * no,
              1.0, Hb.data(), n3l);
         // both derivatives on one function: Xt = [phi; grad phi] D
         gemm(Op::N, Op::T, ldy, nf, no, 2.0, Yo.data(), ldy, Col.data(), nf, 0.0, Xt.data(), ldy);
@@ -394,7 +400,7 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
         }
         // the weights' cross terms dW^T Fb
         if (natom > 1)
-          gemm(Op::T, Op::N, n3, n3l, n, 1.0, dW.data(), n, Fb.data(), n, 1.0, Cr.data(), n3);
+          gemm64(Op::T, Op::N, n3, n3l, n, 1.0, dW.data(), n, Fb.data(), n, 1.0, Cr.data(), n3);
       }
     }
 
