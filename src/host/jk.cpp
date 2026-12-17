@@ -31,9 +31,11 @@ struct JK::Impl {
 
   // plans per grid level, and per precision when one is asked for other
   // than the options' (fp32: 0 or 1; -1 the options')
+  // (a response's fp32 plan also forms its products in fp32)
   Cosx &cosx_plan(int l, int fp32 = -1) {
     const bool f = fp32 < 0 ? opts.cosx_fp32 : fp32 == 1;
-    const int key = l + (f ? 16 : 0);
+    const bool products32 = fp32 == 1;
+    const int key = l + (f ? 16 : 0) + (products32 ? 32 : 0);
     auto it = cosx.find(key);
     if (it != cosx.end())
       return it->second;
@@ -42,6 +44,7 @@ struct JK::Impl {
     o.tolerance = opts.cosx_tolerance;
     o.overlap_fit = opts.cosx_overlap_fit;
     o.precision = f ? kint::COSXOptions::Precision::FP32 : kint::COSXOptions::Precision::FP64;
+    o.fp32_products = products32;
     o.workspace_limit = opts.workspace_limit;
     c.plan = std::make_unique<kint::COSXPlan>(ao, c.grid, o);
     return cosx.emplace(key, std::move(c)).first->second;

@@ -533,6 +533,7 @@ COSXPlan::COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts)
   im.chunk_pts = maxpts;
   im.ws = Workspace((2 + nslab) * Workspace::bytes_for<double>(size_t(maxpts) * nbf) +
                     2 * Workspace::bytes_for<double>(size_t(nbf) * nbf) +
+                    2 * Workspace::bytes_for<float>(size_t(nbf) * nbf) +
                     Workspace::bytes_for<float>(size_t(im.max_chunk_batches) * nsh) +
                     Workspace::bytes_for<double>(size_t(im.max_chunk_batches) * detail::COSX_NBIN) +
                     Workspace::bytes_for<double>(detail::COSX_NBIN) +
@@ -620,6 +621,13 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
   auto G = ws.take<double>(f32 ? 0 : size_t(im.chunk_pts) * nbf * im.nslab);
   auto Gf = ws.take<float>(f32 ? size_t(im.chunk_pts) * nbf * im.nslab : 0);
   auto Ff = ws.take<float>(f32 ? size_t(im.chunk_pts) * nbf : 0);
+  // fp32 products: X and F in fp32 in F's buffer (unused in fp64), D_q and
+  // the chunk's K in fp32 alongside
+  const bool g32 = f32 && im.opts.fp32_products;
+  auto Dqf = ws.take<float>(g32 ? size_t(nbf) * nbf : 0);
+  auto Ktf = ws.take<float>(g32 ? size_t(nbf) * nbf : 0);
+  float *Xf = g32 ? reinterpret_cast<float *>(F.data()) : nullptr;
+  float *Fg = g32 ? Xf + size_t(im.chunk_pts) * nbf : Ff.data();
   const size_t mcb = size_t(im.max_chunk_batches);
   auto nF = ws.take<float>(mcb * nsh);
   auto hist = ws.take<double>(mcb * detail::COSX_NBIN);
@@ -646,6 +654,8 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
                 D.data(), size_t(nbf) * nbf));
   Kokkos::deep_copy(im.work, 0);
   (void)incremental;
+  if (g32)
+    detail::cosx_to_float(Dq.data(), Dqf.data(), size_t(nbf) * nbf);
   const double npts = im.grid.npoints();
   // fp64-accurate either way; emulated where native fp64 is slow
   const auto gemm_prec =
@@ -655,10 +665,16 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
     const int g0 = im.batch_offset_host[b0], np = im.batch_offset_host[b1] - g0;
     im.collocate(g0, np, X.data());
     lap(im.t.collocation);
-    linalg::gemm(linalg::Op::N, linalg::Op::N, np, nbf, nbf, 1.0, X.data(), np, Dq.data(), nbf, 0.0,
-                 F.data(), np, gemm_prec);
-    if (f32)
-      detail::cosx_to_float(F.data(), Ff.data(), size_t(np) * nbf);
+    if (g32) {
+      detail::cosx_to_float(X.data(), Xf, size_t(np) * nbf);
+      linalg::gemm(linalg::Op::N, linalg::Op::N, np, nbf, nbf, 1.0f, Xf, np, Dqf.data(), nbf,
+                   0.0f, Fg, np);
+    } else {
+      linalg::gemm(linalg::Op::N, linalg::Op::N, np, nbf, nbf, 1.0, X.data(), np, Dq.data(), nbf,
+                   0.0, F.data(), np, gemm_prec);
+      if (f32)
+        detail::cosx_to_float(F.data(), Ff.data(), size_t(np) * nbf);
+    }
     lap(im.t.fock_f);
     // the screen: the chunk's share of the tolerance (and what earlier
     // chunks left) spent on the items of smallest bound
@@ -672,7 +688,7 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
           Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {b1 - b0, nsh}), mk);
     };
     if (f32)
-      shell_norm(Ff.data());
+      shell_norm(static_cast<const float *>(Fg));
     else
       shell_norm(F.data());
     const auto &gd = im.grid.device();
@@ -699,14 +715,25 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
         detail::cosx_sum_slabs(Gv.data(), slab, im.nslab);
     };
     if (f32)
-      zero_and_run(Gf, Ff.data());
+      zero_and_run(Gf, Fg);
     else
       zero_and_run(G, F.data());
     lap(im.t.esp);
-    if (f32)
-      detail::cosx_to_double(Gf.data(), F.data(), slab);
-    linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf, np, 1.0, X.data(), np,
-                 f32 ? F.data() : G.data(), np, c == 0 ? 0.0 : 1.0, Kt.data(), nbf, gemm_prec);
+    if (g32) {
+      linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf, np, 1.0f, Xf, np, Gf.data(), np, 0.0f,
+                   Ktf.data(), nbf);
+      double *kt = Kt.data();
+      const float *kf = Ktf.data();
+      const bool first = c == 0;
+      Kokkos::parallel_for(
+          "kint::cosx::add_chunk", Range<>(0, size_t(nbf) * nbf),
+          KOKKOS_LAMBDA(const size_t i) { kt[i] = (first ? 0.0 : kt[i]) + double(kf[i]); });
+    } else {
+      if (f32)
+        detail::cosx_to_double(Gf.data(), F.data(), slab);
+      linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf, np, 1.0, X.data(), np,
+                   f32 ? F.data() : G.data(), np, c == 0 ? 0.0 : 1.0, Kt.data(), nbf, gemm_prec);
+    }
     lap(im.t.contract);
   }
   auto Kd = K;

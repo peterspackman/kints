@@ -183,6 +183,14 @@ TEST_CASE("COSX K against exact exchange", "[cosx]") {
       const double e32 = diff(K32, K);
       std::printf("pure=%d fp32 integrals vs fp64 %.2e\n", pure, e32);
       CHECK(e32 < 1e-6);
+      // and fp32 products
+      o32.fp32_products = true;
+      COSXPlan pp(ao, grid, o32);
+      Matrix Kp;
+      pp.K(D, Kp);
+      const double ep = diff(Kp, K);
+      std::printf("pure=%d fp32 integrals and products vs fp64 %.2e\n", pure, ep);
+      CHECK(ep < 1e-5);
     }
     prev = e;
   }

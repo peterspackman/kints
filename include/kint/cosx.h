@@ -24,6 +24,10 @@ struct COSXOptions {
   // F = X D and K = X^T G are fp64 either way: in fp32 they would carry
   // ~5e-8 relative into K, 1e-5 Eh for a 70-atom exchange energy.
   enum class Precision { FP32, FP64 } precision{Precision::FP32};
+  // With FP32: the GEMMs F = X D and K = X^T G in fp32 too (each chunk's K
+  // summed in fp64), ~1e-7 relative in K: for iterative solvers that
+  // converge to well above that, such as a CPHF.
+  bool fp32_products{false};
   // Device memory for the per-chunk X, F, G (points per chunk follow).
   size_t workspace_limit{size_t(1) << 30};
 };
