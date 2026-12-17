@@ -82,6 +82,9 @@ public:
   // error is within cosx_tolerance, so n of them add to at most n times
   // that). omega > 0: the long-range operator erf(omega r12) / r12.
   void K_cosx(const double *D, double *K, bool incremental = false, double omega = 0.0) const;
+  // The COSX sweep K'[D] (kint::COSXPlan::K_sweep): sum_g X_gm G_gn for
+  // F = X D, without the overlap fit or the symmetrisation, for any D.
+  void K_cosx_sweep(const double *D, double *K, double omega = 0.0) const;
   // K_cosx of each density (full builds) with fp32 or fp64 integrals,
   // whatever the options' precision: a CPHF response's, whose tolerance
   // fp32 integrals meet while its SCF needs fp64.

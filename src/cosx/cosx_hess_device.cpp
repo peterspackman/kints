@@ -794,6 +794,7 @@ Matrix COSXPlan::overlap_derivatives(const Matrix &Y, const std::vector<int> &sh
     throw std::invalid_argument("kint::COSXPlan::overlap_derivatives: one atom per shell");
   if (int(Y.extent(0)) != nbf)
     throw std::invalid_argument("kint::COSXPlan::overlap_derivatives: Y has nbf rows");
+  Kokkos::Timer timer;
   const bool pure = im.ao.pure();
   const auto bs = im.ao.device();
   std::vector<int> abf_off(natom + 1, 0), abf, bf_atom(nbf);
@@ -920,7 +921,7 @@ Matrix COSXPlan::overlap_derivatives(const Matrix &Y, const std::vector<int> &sh
           });
     }
     linalg::gemm(Op::T, Op::N, nbf, int(ncx), np, 1.0, X.data(), np, R.data(), np, 1.0, F.data(),
-                 nbf);
+                 nbf, device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64);
     // the rows of each function's atom: -(d_a phi)^T w phi Y, its sum over
     // the parent's points taken off the parent
     for (size_t s = 0; s + 1 < seg_off.size(); ++s) {
@@ -944,6 +945,11 @@ Matrix COSXPlan::overlap_derivatives(const Matrix &Y, const std::vector<int> &sh
             f[mu + nn * ((3 * size_t(P) + a) * nc + j)] += v;
           });
     }
+  }
+  if (im.profile) {
+    Kokkos::fence();
+    std::printf("COSX overlap derivatives %.1f ms (%d columns, %zu chunks)\n",
+                1e3 * timer.seconds(), nc, chunk.size() - 1);
   }
   return F;
 }

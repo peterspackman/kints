@@ -51,6 +51,9 @@ public:
   // one K after another). The screen is the single build's, on the largest
   // F of the densities.
   void K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double omega = 0.0) const;
+  // The sweep itself for any D: K'_mn = sum_g X_gm G_gn with F = X D,
+  // neither fitted nor symmetrised (K above is sym(K'[D_q])). Screened as K.
+  void K_sweep(const Matrix &D, Matrix &K, double omega = 0.0) const;
 
   // Gradient of sum_s tr(D_s K[D_s]) for symmetric densities D_s, with the
   // grid's points moving with their atoms (partition weights included) and
@@ -103,6 +106,7 @@ public:
   const Timings &last_timings() const;
 
 private:
+  void k_build(const Matrix &D, Matrix &K, double omega, bool sweep) const;
   struct Impl;
   std::unique_ptr<Impl> m_impl;
 };

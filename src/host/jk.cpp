@@ -151,6 +151,14 @@ void JK::K_cosx(const double *D, double *Kout, bool incremental, double omega) c
   m_impl->download(m_impl->out, Kout);
 }
 
+void JK::K_cosx_sweep(const double *D, double *Kout, double omega) const {
+  auto &c = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level);
+  m_impl->upload(D, m_impl->in, m_impl->ao.nbf());
+  m_impl->ensure_out();
+  c.plan->K_sweep(m_impl->in, m_impl->out, omega);
+  m_impl->download(m_impl->out, Kout);
+}
+
 void JK::K_cosx_response(const std::vector<const double *> &D, const std::vector<double *> &K,
                          bool fp32, double omega) const {
   auto &c = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level, fp32 ? 1 : 0);

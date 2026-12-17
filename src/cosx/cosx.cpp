@@ -616,7 +616,38 @@ int COSXPlan::nshell_pairs() const { return m_impl->npairs; }
 int COSXPlan::chunk_points() const { return m_impl->chunk_pts; }
 const COSXPlan::Timings &COSXPlan::last_timings() const { return m_impl->t; }
 
+namespace detail {
+// Kt (+)= the chunk's fp32 K
+struct CosxAddChunk {
+  double *kt;
+  const float *kf;
+  bool first;
+  KINT_FN void operator()(const size_t i) const { kt[i] = (first ? 0.0 : kt[i]) + double(kf[i]); }
+};
+// K = sym(Kt), or Kt itself for the sweep
+struct CosxFinishK {
+  Matrix K;
+  const double *kt;
+  int nbf;
+  bool sweep;
+  KINT_FN void operator()(const int i, const int j) const {
+    K(i, j) = sweep ? kt[i + size_t(nbf) * j]
+                    : 0.5 * (kt[i + size_t(nbf) * j] + kt[j + size_t(nbf) * i]);
+  }
+};
+} // namespace detail
+
 void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) const {
+  // incremental builds screen alike
+  (void)incremental;
+  k_build(D, K, omega, false);
+}
+
+void COSXPlan::K_sweep(const Matrix &D, Matrix &K, double omega) const {
+  k_build(D, K, omega, true);
+}
+
+void COSXPlan::k_build(const Matrix &D, Matrix &K, double omega, bool sweep) const {
   const auto &im = *m_impl;
   const int nbf = im.ao.nbf(), nsh = im.ao.nshells();
   if (K.extent(0) != size_t(nbf))
@@ -657,7 +688,7 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
       timer.reset();
     }
   };
-  if (im.Q.extent(0))
+  if (im.Q.extent(0) && !sweep)
     linalg::gemm(linalg::Op::N, linalg::Op::N, nbf, nbf, nbf, 1.0, im.Q.data(), nbf, D.data(),
                  int(D.stride(1)), 0.0, Dq.data(), nbf);
   else
@@ -665,7 +696,6 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
         Dq, Kokkos::View<const double *, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
                 D.data(), size_t(nbf) * nbf));
   Kokkos::deep_copy(im.work, 0);
-  (void)incremental;
   if (g32)
     detail::cosx_to_float(Dq.data(), Dqf.data(), size_t(nbf) * nbf);
   const double npts = im.grid.npoints();
@@ -734,12 +764,8 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
     if (g32) {
       linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf, np, 1.0f, Xf, np, Gf.data(), np, 0.0f,
                    Ktf.data(), nbf);
-      double *kt = Kt.data();
-      const float *kf = Ktf.data();
-      const bool first = c == 0;
-      Kokkos::parallel_for(
-          "kint::cosx::add_chunk", Range<>(0, size_t(nbf) * nbf),
-          KOKKOS_LAMBDA(const size_t i) { kt[i] = (first ? 0.0 : kt[i]) + double(kf[i]); });
+      Kokkos::parallel_for("kint::cosx::add_chunk", Range<>(0, size_t(nbf) * nbf),
+                           detail::CosxAddChunk{Kt.data(), Ktf.data(), c == 0});
     } else {
       if (f32)
         detail::cosx_to_double(Gf.data(), F.data(), slab);
@@ -748,14 +774,9 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
     }
     lap(im.t.contract);
   }
-  auto Kd = K;
-  auto Ktv = Kt;
-  Kokkos::parallel_for(
-      "kint::cosx::symmetrise",
-      Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {nbf, nbf}),
-      KOKKOS_LAMBDA(const int i, const int j) {
-        Kd(i, j) = 0.5 * (Ktv(i + size_t(nbf) * j) + Ktv(j + size_t(nbf) * i));
-      });
+  Kokkos::parallel_for("kint::cosx::symmetrise",
+                       Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {nbf, nbf}),
+                       detail::CosxFinishK{K, Kt.data(), nbf, sweep});
   im.reorder_batches();
   if (prof) {
     ExecSpace().fence();
