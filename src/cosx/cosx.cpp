@@ -818,6 +818,9 @@ void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double om
   const auto gemm_prec =
       device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64;
   const double npts = im.grid.npoints();
+  double tp[3] = {};
+  int nchunk = 0;
+  Kokkos::Timer pt;
   for (int d0 = 0; d0 < nd; d0 += ng) {
     const int g = std::min(ng, nd - d0);
     Workspace::Frame frame(ws);
@@ -896,6 +899,8 @@ void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double om
       detail::CosxScreen sc;
       sc.nF = nF.data();
       sc.sel = sel.data();
+      if (im.profile)
+        Kokkos::fence(), tp[0] += pt.seconds(), pt.reset();
       Kokkos::deep_copy(Gf, 0.0f);
       detail::CosxMulti m;
       m.nd = g;
@@ -904,6 +909,9 @@ void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double om
       m.gstride = slab1;
       m.slab = slab;
       im.esp_chunk(b0, nb, g0, np, Ff.data(), Gf.data(), sc, true, omega * omega, m);
+      if (im.profile)
+        Kokkos::fence(), tp[1] += pt.seconds(), pt.reset();
+      ++nchunk;
       if (nslab > 1)
         detail::cosx_sum_slabs(Gf.data(), slab, nslab);
       linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf * g, np, 1.0f, Xf.data(), np, Gf.data(),
@@ -913,6 +921,8 @@ void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double om
       Kokkos::parallel_for(
           "kint::cosx::add_chunk", Range<>(0, nn * g),
           KOKKOS_LAMBDA(const size_t i) { kt[i] += double(kf[i]); });
+      if (im.profile)
+        Kokkos::fence(), tp[2] += pt.seconds(), pt.reset();
       b0 = b1;
     }
     for (int d = 0; d < g; ++d) {
@@ -926,6 +936,10 @@ void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double om
           });
     }
   }
+  if (im.profile)
+    std::printf("COSX K x%d (%d at a time, %d chunks): F and screen %.1f, integrals %.1f, "
+                "contract %.1f ms\n",
+                nd, ng, nchunk, 1e3 * tp[0], 1e3 * tp[1], 1e3 * tp[2]);
 }
 
 void COSXPlan::Impl::reorder_batches() const {
