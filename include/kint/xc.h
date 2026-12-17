@@ -214,7 +214,7 @@ public:
 
   // The XC energy's nuclear Hessian terms and the potential's nuclear
   // derivatives contracted with the occupied orbitals (XCHessianTerms), for
-  // the closed-shell density D = 2 C_o C_o^T (LDA or GGA): the basis
+  // the closed-shell density D = 2 C_o C_o^T (LDA, GGA or meta-GGA): the basis
   // functions move with their atoms (shell_atom: each shell's), the grid's
   // points with theirs and the partition weights are differentiated to first
   // order. Points whose density is below density_threshold are dropped.
