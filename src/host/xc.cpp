@@ -68,7 +68,7 @@ XC::XC(const std::vector<Shell> &ao, bool pure, const std::vector<Atom> &atoms,
   std::vector<kint::Atom> ka;
   for (const auto &a : atoms)
     ka.push_back({a.Z, a.r});
-  im.grid = kint::MolecularGrid::from_points(ka, points, point_atom);
+  im.grid = kint::MolecularGrid::from_points(ka, points, point_atom, {}, settings.partition_size);
   kint::XCOptions o;
   o.basis_threshold = settings.basis_threshold;
   o.chunk_points = settings.chunk_points;

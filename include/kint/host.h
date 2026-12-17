@@ -301,6 +301,9 @@ public:
     // VV10 nonlocal correlation (kint::xc::NonLocal; b = 0: none), added to
     // the components: with no components, the nonlocal term alone.
     double vv10_b{0.0}, vv10_C{0.0};
+    // per atom, the Becke partition's size parameter (see
+    // MolecularGrid::from_points), for the weights' nuclear derivatives
+    std::vector<double> partition_size;
     size_t workspace_limit{size_t(1) << 30};
   };
   // Whether every (libxc id, weight) term is implemented.

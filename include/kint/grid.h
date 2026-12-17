@@ -28,10 +28,15 @@ public:
   static MolecularGrid cosx(const std::vector<Atom> &atoms, int level, GridOptions opts = {});
   // A grid made elsewhere (e.g. a DFT grid): points x, y, z, weight (bohr)
   // with the atom each belongs to, batched per atom by recursive coordinate
-  // bisection. Partition cutoffs are not applied.
+  // bisection. Partition cutoffs are not applied. partition_size: per atom,
+  // the size whose ratios give Becke's size adjustment, as the partition
+  // that made the weights has it (only the weights' nuclear derivatives use
+  // it); empty: the square roots of the rounded Bragg radii (Treutler-
+  // Ahlrichs), as cosx() has.
   static MolecularGrid from_points(const std::vector<Atom> &atoms,
                                    const std::vector<std::array<double, 4>> &points,
-                                   const std::vector<int> &point_atom, GridOptions opts = {});
+                                   const std::vector<int> &point_atom, GridOptions opts = {},
+                                   const std::vector<double> &partition_size = {});
 
   int npoints() const { return m_npoints; }
   // For a grid from from_points: the caller's index of each point, in the

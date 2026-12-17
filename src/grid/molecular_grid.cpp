@@ -307,7 +307,8 @@ MolecularGrid MolecularGrid::cosx(const std::vector<Atom> &atoms, int level, Gri
 
 MolecularGrid MolecularGrid::from_points(const std::vector<Atom> &atoms,
                                          const std::vector<std::array<double, 4>> &points,
-                                         const std::vector<int> &point_atom, GridOptions opts) {
+                                         const std::vector<int> &point_atom, GridOptions opts,
+                                         const std::vector<double> &partition_size) {
   const int na = int(atoms.size());
   const size_t np = points.size();
   if (point_atom.size() != np)
@@ -384,7 +385,8 @@ MolecularGrid MolecularGrid::from_points(const std::vector<Atom> &atoms,
   for (int a = 0; a < na; ++a) {
     for (int c = 0; c < 3; ++c)
       ha(a, c) = atoms[a].r[c];
-    ha(a, 3) = std::sqrt(bragg_radius_bohr(atoms[a].Z));
+    ha(a, 3) = int(partition_size.size()) == na ? partition_size[a]
+                                                : std::sqrt(bragg_radius_bohr(atoms[a].Z));
   }
   Kokkos::deep_copy(dev.points, hp);
   Kokkos::deep_copy(dev.batch_offset, ho);
