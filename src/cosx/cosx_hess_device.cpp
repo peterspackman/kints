@@ -297,7 +297,7 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
       m.slab = blk * no;
       m.nslab = 1;
       m.in_order = true;
-      im.esp_chunk(b0, nb, g0, np, Co.data(), GC.data(), sc, false, omega * omega, m);
+      im.esp_chunk(b0, nb, g0, np, Co.data(), GC.data(), sc, fp32, omega * omega, m);
     }
     bmm(Op::N, Op::N, np, no, nbf, 1.0, GC.data(), np, (long long)blk, Co.data(), nbf, 0, 0.0,
         MG.data(), np, (long long)onp, no);
