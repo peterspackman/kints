@@ -169,7 +169,8 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   const size_t per_point = sizeof(double) * (19 * nn + 8 * size_t(no) + (hasx ? 7 : 5) * nnox +
                                              nn * no + size_t(no) * no + 2 * nn * n3 + 2 * n3 +
                                              15 * size_t(natom)) +
-                           sizeof(int);
+                           sizeof(int) +
+                           (fp32 ? sizeof(float) * (nn * n3 + nn + nnox + size_t(no)) : 0);
   const size_t budget =
       std::clamp<size_t>(linalg::free_bytes() / 2, size_t(1) << 30, size_t(8) << 30);
   const int target = int(std::clamp<size_t>(budget / per_point, size_t(maxb),
@@ -240,7 +241,24 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   DV bscr = dv("hess_becke_scratch", natom > 1 ? P1 * 6 * natom : 0);
   // the Fock derivatives' products, one GEMM each over every coordinate:
   // FA[mu + nbf (j + no X)] and FB[mu + nbf (X + n3 j)]
-  DV FA = dv("hess_FA", nn * no * n3), FB = dv("hess_FB", nn * no * n3);
+  DV FA = dv("hess_FA", fp32 ? 1 : nn * no * n3), FB = dv("hess_FB", fp32 ? 1 : nn * no * n3);
+  // with fp32 integrals the products' integral-derived factors are only
+  // fp32-accurate, and the products run in fp32 on copies of both factors
+  FV FAf("hess_FAf", fp32 ? nn * no * n3 : 1), FBf("hess_FBf", fp32 ? nn * no * n3 : 1),
+      Taf("hess_Taf", fp32 ? P1 * nn * n3 : 1), Saf("hess_Saf", fp32 ? P1 * nn : 1),
+      Sbf("hess_Sbf", fp32 ? P1 * nnox : 1), Swf("hess_Swf", fp32 ? P1 * no : 1);
+  auto to_float = [](const DV &x, FV &y, size_t n) {
+    const double *xs = x.data();
+    float *ys = y.data();
+    Kokkos::parallel_for(
+        "kint::cosx::hess_to_float", Policy(0, n),
+        KOKKOS_LAMBDA(const size_t i) { ys[i] = float(xs[i]); });
+  };
+  auto smm = [&](Op ta, Op tb, int m, int n, int k, float alpha, const float *A, int lda,
+                 const float *B, int ldb, float beta, float *C, int ldc) {
+    if (m > 0 && n > 0 && k > 0)
+      linalg::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+  };
   // the second derivatives' rows: about a thousand teams per class launch,
   // as far as ~512 MB of rows allow
   const size_t rowsz = size_t(n3) * n3;
@@ -601,26 +619,55 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
       // part k of F (orbital columns k no..): FA, plus FB when with_b
       auto scatter = [&](int k, bool with_b) {
         const double *fa = FA.data(), *fb = FB.data();
+        const float *faf = FAf.data(), *fbf = FBf.data();
+        const bool f = fp32;
         Kokkos::parallel_for(
             "kint::cosx::hess_fock_scatter", Policy(0, size_t(nbf) * no * n3),
             KOKKOS_LAMBDA(const size_t i) {
               const int mu = int(i % nbf), j = int((i / nbf) % no), Xc = int(i / mid);
-              double v = fa[i];
+              const size_t ib = mu + size_t(nbf) * (Xc + size_t(n3) * j);
+              double v = f ? double(faf[i]) : fa[i];
               if (with_b)
-                v += fb[mu + size_t(nbf) * (Xc + size_t(n3) * j)];
+                v += f ? double(fbf[ib]) : fb[ib];
               F[mu + size_t(nbf) * (size_t(Xc) * fcol + size_t(k) * no + j)] += v;
             });
       };
       const int nx = no * n3, nfx = nbf * n3;
-      mm(Op::T, Op::N, nbf, nx, np, 1.0, X.data(), np, TVCo.data(), np, 0.0, FA.data(), nbf);
-      mm(Op::T, Op::N, nbf, nx, np, 1.0, GV.data(), np, psik.data(), np, 1.0, FA.data(), nbf);
-      mm(Op::T, Op::N, nfx, no, np, 1.0, TV.data(), np, wpsi.data(), np, 0.0, FB.data(), nfx);
-      scatter(0, true);
-      mm(Op::T, Op::N, nbf, nx, np, 1.0, X.data(), np, TUCo.data(), np, 0.0, FA.data(), nbf);
-      scatter(1, false);
-      mm(Op::T, Op::N, nbf, nx, np, 1.0, GU.data(), np, chik.data(), np, 0.0, FA.data(), nbf);
-      mm(Op::T, Op::N, nfx, no, np, 1.0, TU.data(), np, wchi.data(), np, 0.0, FB.data(), nfx);
-      scatter(2, true);
+      if (fp32) {
+        float *fa = FAf.data(), *fb = FBf.data(), *ta = Taf.data(), *sa = Saf.data(),
+              *sb = Sbf.data(), *sw = Swf.data();
+        to_float(X, Saf, blk);
+        to_float(TVCo, Sbf, xnp);
+        smm(Op::T, Op::N, nbf, nx, np, 1.0f, sa, np, sb, np, 0.0f, fa, nbf);
+        to_float(GV, Saf, blk);
+        to_float(psik, Sbf, xnp);
+        smm(Op::T, Op::N, nbf, nx, np, 1.0f, sa, np, sb, np, 1.0f, fa, nbf);
+        to_float(TV, Taf, blk * n3);
+        to_float(wpsi, Swf, onp);
+        smm(Op::T, Op::N, nfx, no, np, 1.0f, ta, np, sw, np, 0.0f, fb, nfx);
+        scatter(0, true);
+        to_float(X, Saf, blk);
+        to_float(TUCo, Sbf, xnp);
+        smm(Op::T, Op::N, nbf, nx, np, 1.0f, sa, np, sb, np, 0.0f, fa, nbf);
+        scatter(1, false);
+        to_float(GU, Saf, blk);
+        to_float(chik, Sbf, xnp);
+        smm(Op::T, Op::N, nbf, nx, np, 1.0f, sa, np, sb, np, 0.0f, fa, nbf);
+        to_float(TU, Taf, blk * n3);
+        to_float(wchi, Swf, onp);
+        smm(Op::T, Op::N, nfx, no, np, 1.0f, ta, np, sw, np, 0.0f, fb, nfx);
+        scatter(2, true);
+      } else {
+        mm(Op::T, Op::N, nbf, nx, np, 1.0, X.data(), np, TVCo.data(), np, 0.0, FA.data(), nbf);
+        mm(Op::T, Op::N, nbf, nx, np, 1.0, GV.data(), np, psik.data(), np, 1.0, FA.data(), nbf);
+        mm(Op::T, Op::N, nfx, no, np, 1.0, TV.data(), np, wpsi.data(), np, 0.0, FB.data(), nfx);
+        scatter(0, true);
+        mm(Op::T, Op::N, nbf, nx, np, 1.0, X.data(), np, TUCo.data(), np, 0.0, FA.data(), nbf);
+        scatter(1, false);
+        mm(Op::T, Op::N, nbf, nx, np, 1.0, GU.data(), np, chik.data(), np, 0.0, FA.data(), nbf);
+        mm(Op::T, Op::N, nfx, no, np, 1.0, TU.data(), np, wchi.data(), np, 0.0, FB.data(), nfx);
+        scatter(2, true);
+      }
       lap(8);
       // the basis functions differentiated themselves: rows of each atom's
       // functions, and for each parent all rows (the points moving)
