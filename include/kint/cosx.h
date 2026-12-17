@@ -66,9 +66,7 @@ public:
   // v = D Q^T phi with Q = S_num^-1 S from the overlap fit, else 1; A the
   // potential integrals there), for D = C_o C_o^T, with the points moving
   // with their atoms, and the coefficients' derivatives that a CPHF needs:
-  //   H [3 natom][3 natom]: sum_g of the second derivatives of w e with the
-  //     partition weights fixed, and the cross terms of the weights' first
-  //     derivatives with e's (the weights' second derivatives are not in it);
+  //   H [3 natom][3 natom]: sum_g of the second derivatives of w e;
   //   F [nbf][3 no 3 natom], per coordinate X the columns 3 no X onwards:
   //     [d(K' C_o)/dX | (K'^X D) C_o | (K'^X D)^T Q C_o] with the K' of the
   //     grid sum, at fixed Q in the last two, where the first takes the

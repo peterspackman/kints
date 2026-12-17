@@ -9,6 +9,7 @@
 #include "cosx/kernels_cosx_hess.h"
 #include "xc/kernels_xc.h"
 #include "xc/kernels_xc_hess.h"
+#include "grid/becke_hessian.h"
 #include "xc/xc_impl.h"
 #include <algorithm>
 #include <cstdio>
@@ -459,6 +460,13 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
     }
   }
   ExecSpace().fence();
+  // the partition weights' second derivatives, e in the caller's order
+  if (want_h) {
+    const auto &si = im.grid.source_index();
+    const IV gsrc = si.empty() ? IV() : upload(si, "kint::xc::hess_grid_source");
+    detail::add_becke_weight_hessian(im.grid, out.e.data(), si.empty() ? nullptr : gsrc.data(),
+                                     out.H);
+  }
   lap(9);
   if (profile)
     std::printf("XC Hessian terms: %d points, %d chunks, blocks of %d; ", im.npoints,
@@ -466,7 +474,7 @@ void hessian_impl(const Impl &im, const Matrix &Co, const std::vector<int> &shel
   if (profile)
     std::printf("XC Hessian terms: setup %.1f, density %.1f, first derivatives %.1f, weights "
                 "%.1f, Fock response %.1f, Fock rows %.1f, Fock weights %.1f, Hessian kernel and "
-                "pairs %.1f, one function %.1f, out %.1f ms\n",
+                "pairs %.1f, one function %.1f, weights' second derivatives and out %.1f ms\n",
                 1e3 * tp[0], 1e3 * tp[1], 1e3 * tp[2], 1e3 * tp[3], 1e3 * tp[4], 1e3 * tp[5],
                 1e3 * tp[6], 1e3 * tp[7], 1e3 * tp[8], 1e3 * tp[9]);
 }

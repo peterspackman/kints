@@ -22,7 +22,7 @@ set(KINT_SOURCES
   xc/xc.cpp xc/xc_hessian.cpp xc/xc_functional.cpp xc/xc_functional_lda.cpp xc/xc_functional_gga.cpp
   xc/xc_kernel_lda.cpp xc/xc_kernel_gga.cpp xc/xc_kernel_mgga.cpp
   xc/xc_functional_mgga.cpp
-  grid/molecular_grid.cpp grid/cosx_tables.cpp
+  grid/molecular_grid.cpp grid/cosx_tables.cpp grid/becke_hessian.cpp
   linalg/ozaki.cpp)
 if(KINT_DEVICE_BACKEND)
   list(APPEND KINT_SOURCES eri/eri_device.cpp integrals/coulomb_grad_device.cpp

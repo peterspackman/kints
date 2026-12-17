@@ -203,10 +203,11 @@ void JK::cosx_hessian_terms(const double *Co, int no, const double *B, const dou
   const auto t = c.plan->hessian_terms(Cd, Bd, Qd, m_impl->shell_atom, threshold, omega, fp32);
   Kokkos::deep_copy(HostMatrix(H, n3, n3), t.H);
   Kokkos::deep_copy(HostMatrix(F, n, 3 * no * n3), t.F);
-  Kokkos::deep_copy(
-      Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-          e, t.e.extent(0)),
-      t.e);
+  if (e)
+    Kokkos::deep_copy(
+        Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+            e, t.e.extent(0)),
+        t.e);
 }
 
 void JK::cosx_overlap_derivatives(const double *Y, int nc, double *dSY) const {

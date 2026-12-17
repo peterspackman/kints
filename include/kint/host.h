@@ -98,8 +98,8 @@ public:
   // (kint::COSXPlan::hessian_terms) for the no occupied columns Co (nbf x
   // no), the overlap fit's B (nbf x nbf) and Q^X C_o (QxCo, nbf x 3 natom
   // no, or null): H (3 natom x 3 natom), F (nbf x 3 no 3 natom) and the
-  // integrand e per grid point (cosx_grid's order); fp32: the integrals in
-  // fp32. Device backends only.
+  // integrand e per grid point (cosx_grid's order, or null); fp32: the
+  // integrals in fp32. Device backends only.
   void cosx_hessian_terms(const double *Co, int no, const double *B, const double *QxCo,
                           double threshold, double omega, bool fp32, double *H, double *F,
                           double *e) const;
@@ -341,9 +341,9 @@ public:
   void set_response_orbitals(const double *Co, int nocc, bool fp32);
   void response(const double *Cx, int nd, double *G) const;
   // The closed-shell XC Hessian terms (kint::XCPlan::hessian_terms) for
-  // D = 2 C_o C_o^T (Co nbf x nocc), LDA or GGA: H (3 natom x 3 natom) and
-  // e (per point, the constructor's order), or null for neither; F
-  // (nbf x nocc 3 natom), or null.
+  // D = 2 C_o C_o^T (Co nbf x nocc), LDA or GGA: H (3 natom x 3 natom), or
+  // null; e (per point, the constructor's order), or null; F (nbf x nocc
+  // 3 natom), or null.
   void hessian_terms(const double *Co, int nocc, double density_threshold, double *H, double *F,
                      double *e) const;
 

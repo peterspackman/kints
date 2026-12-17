@@ -158,10 +158,11 @@ void XC::hessian_terms(const double *Co, int nocc, double density_threshold, dou
                                         F != nullptr);
   if (H) {
     Kokkos::deep_copy(HostMatrix(H, n3, n3), t.H);
-    Kokkos::deep_copy(
-        Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-            e, im.grid.npoints()),
-        Kokkos::subview(t.e, std::make_pair(0, im.grid.npoints())));
+    if (e)
+      Kokkos::deep_copy(
+          Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+              e, im.grid.npoints()),
+          Kokkos::subview(t.e, std::make_pair(0, im.grid.npoints())));
   }
   if (F)
     Kokkos::deep_copy(HostMatrix(F, n, size_t(nocc) * n3), t.F);

@@ -1,6 +1,7 @@
 #include "core/dispatch.h"
 #include "cosx/cosx_plan.h"
 #include "cosx/kernels_cosx_hess.h"
+#include "grid/becke_hessian.h"
 #include <algorithm>
 #include <cstdio>
 #include <kint/core/spherical.h>
@@ -712,13 +713,17 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
           Hh(3 * A + a, 3 * C + b) += 2.0 * v;
         }
   Kokkos::deep_copy(out.H, Hh);
+  // the partition weights' second derivatives
+  timer.reset();
+  detail::add_becke_weight_hessian(im.grid, out.e.data(), nullptr, out.H);
+  lap(11);
   if (im.profile)
     std::printf("COSX Hessian: setup %.1f, A C_o %.1f, products %.1f, derivative products %.1f, "
                 "second derivatives %.1f, basis terms %.1f, weights and projection %.1f, Fock "
-                "%.1f ms (%zu chunks)\n",
+                "%.1f, weights' second derivatives %.1f ms (%zu chunks)\n",
                 tphase[0] * 1e3, tphase[1] * 1e3, tphase[2] * 1e3, tphase[3] * 1e3,
                 tphase[4] * 1e3, tphase[5] * 1e3, tphase[6] * 1e3,
-                (tphase[7] + tphase[8] + tphase[9] + tphase[10]) * 1e3,
+                (tphase[7] + tphase[8] + tphase[9] + tphase[10]) * 1e3, tphase[11] * 1e3,
                 chunk.size() - 1);
   if (im.profile)
     std::printf("  Fock: right-hand sides %.1f, products %.1f, atoms' rows %.1f, parents' rows "

@@ -156,7 +156,7 @@ struct XCGradient {
 // The closed-shell XC energy's nuclear Hessian and potential derivatives
 // (XCPlan::hessian_terms), coordinates X = 3 A + d.
 struct XCHessianTerms {
-  // d2 E_xc / dX dY but for the partition weights' second derivatives
+  // d2 E_xc / dX dY, the partition weights' second derivatives included
   Matrix H;
   // dV_xc/dX C_o: nbf x no column blocks, X-major
   Matrix F;
