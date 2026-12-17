@@ -344,7 +344,7 @@ public:
   void set_response_orbitals(const double *Co, int nocc, bool fp32);
   void response(const double *Cx, int nd, double *G) const;
   // The XC Hessian terms (kint::XCPlan::hessian_terms) for D = 2 C_o C_o^T
-  // (Co nbf x nocc), or with n_alpha >= 0 unrestricted (LDA or GGA), the
+  // (Co nbf x nocc), or with n_alpha >= 0 unrestricted, the
   // spin densities from the first n_alpha columns and the rest: H (3 natom
   // x 3 natom), or null; e (per point, the constructor's order), or null; F
   // (nbf x nocc 3 natom), or null.

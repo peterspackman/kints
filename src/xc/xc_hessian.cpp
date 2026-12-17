@@ -1,6 +1,5 @@
-// The XC energy's nuclear Hessian terms (LDA, GGA, meta-GGA; unrestricted
-// LDA and GGA) and the XC potential's
-// nuclear derivatives (contracted with C_o), on the plan's chunks, taken in
+// The XC energy's nuclear Hessian terms (LDA, GGA, meta-GGA; restricted or
+// unrestricted) and the XC potential's nuclear derivatives (contracted with C_o), on the plan's chunks, taken in
 // blocks of whole grid batches. Per block the derivatives with the basis
 // functions moving are formed per point and local coordinate (the chunk's
 // atoms), the points moving with their parents by projection (the
@@ -197,9 +196,9 @@ void hessian_impl(const Impl &im, const Matrix &Co, int na, const std::vector<in
   const size_t P = size_t(pb);
   DV Xc = dv("xch_X", NQ * P * mf), Col = dv("xch_C", size_t(mf) * no),
      Yo = dv("xch_Yo", NY * P * no), Xt = dv("xch_Xt", NS * NY * P * mf);
-  DV rho = dv("xch_rho", NS * P), sigma = dv("xch_sigma", NG * P), tau = dv("xch_tau", P),
+  DV rho = dv("xch_rho", NS * P), sigma = dv("xch_sigma", NG * P), tau = dv("xch_tau", NS * P),
      grad = dv("xch_grad", 3 * NS * P), exc = dv("xch_exc", P), vrho = dv("xch_vrho", NS * P),
-     vsigma = dv("xch_vsigma", NG * P), vtau = dv("xch_vtau", P), v2 = dv("xch_v2", nh * P),
+     vsigma = dv("xch_vsigma", NG * P), vtau = dv("xch_vtau", NS * P), v2 = dv("xch_v2", nh * P),
      c0 = dv("xch_c0", NS * KC * P), cu = dv("xch_cu", NS * KC * P), ws = dv("xch_ws", P);
   DV psi = dv("xch_psi", P * no * NP * maxA), D1 = dv("xch_D1", P * NS * KD * m3),
      D1p = dv("xch_D1p", P * NS * KD * m3);
@@ -502,14 +501,14 @@ XCHessianTerms XCPlan::hessian_terms(const Matrix &Co, const std::vector<int> &s
   if (int(Co.extent(0)) != im.ao.nbf())
     throw std::invalid_argument("kint::XCPlan::hessian_terms: C_o is not nbf rows");
   const bool pol = n_alpha >= 0;
-  if (pol && (im.mgga || n_alpha > int(Co.extent(1))))
-    throw std::invalid_argument(
-        im.mgga ? "kint::XCPlan::hessian_terms: unrestricted meta-GGAs are not supported"
-                : "kint::XCPlan::hessian_terms: n_alpha exceeds C_o's columns");
+  if (pol && n_alpha > int(Co.extent(1)))
+    throw std::invalid_argument("kint::XCPlan::hessian_terms: n_alpha exceeds C_o's columns");
   XCHessianTerms out;
   const auto &C = Co;
   const double thr = density_threshold;
-  if (im.mgga)
+  if (im.mgga && pol)
+    hessian_impl<2, true>(im, C, n_alpha, shell_atom, thr, hessian, fock, out);
+  else if (im.mgga)
     hessian_impl<2, false>(im, C, 0, shell_atom, thr, hessian, fock, out);
   else if (im.gga && pol)
     hessian_impl<1, true>(im, C, n_alpha, shell_atom, thr, hessian, fock, out);

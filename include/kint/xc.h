@@ -219,7 +219,7 @@ public:
   // points with theirs and the partition weights are differentiated to first
   // order. Points whose density is below density_threshold are dropped.
   // hessian, fock: which of H (and e) and F to form.
-  // n_alpha >= 0: unrestricted (LDA or GGA), the first n_alpha columns of
+  // n_alpha >= 0: unrestricted, the first n_alpha columns of
   // C_o the alpha orbitals and the rest the beta ones, P^s = C^s C^s^T; F
   // then has n_alpha + n_beta columns per coordinate, alpha first.
   XCHessianTerms hessian_terms(const Matrix &Co, const std::vector<int> &shell_atom,
