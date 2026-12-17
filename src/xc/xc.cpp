@@ -62,6 +62,8 @@ struct XCPlan::Impl {
   // and for a gradient, the explicit point terms and F/2 per point
   mutable bool nl_grad{false};
   Kokkos::View<double *, MemSpace> nl_gpos, nl_fhalf;
+  // vxc without the potential (XCPlan::energy)
+  mutable bool energy_only{false};
   mutable Workspace ws, gws; // gws: the gradient's, sized on first use
   mutable Timings t;
   mutable double electrons{0};
@@ -324,6 +326,16 @@ void evaluate_terms(const detail::xc::Terms &t, bool pol, xc::Family fam, int n,
 } // namespace
 
 double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V) const {
+  return vxc(D, V, {});
+}
+
+double XCPlan::energy(const std::vector<Matrix> &D) const {
+  std::vector<Matrix> V;
+  m_impl->energy_only = true;
+  struct Reset {
+    bool &b;
+    ~Reset() { b = false; }
+  } reset{m_impl->energy_only};
   return vxc(D, V, {});
 }
 
@@ -642,6 +654,8 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
             });
       }
       lap(im.t.functional);
+      if (im.energy_only)
+        continue;
       // V_loc = X^T W, into V
       auto policy2 =
           Kokkos::MDRangePolicy<ExecSpace,

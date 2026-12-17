@@ -752,6 +752,7 @@ TEST_CASE("XC energy and potential against a host quadrature", "[xc]") {
       std::vector<Matrix> V;
       plan.set_precision(XCOptions::Precision::FP64);
       CHECK(std::abs(plan.vxc(D, V) - Eref) <= 1e-9 * std::abs(Eref));
+      CHECK(std::abs(plan.energy(D) - Eref) <= 1e-9 * std::abs(Eref));
       XCPlan plan64(ao, grid, f, XCOptions{});
       CHECK_THROWS(plan64.set_precision(XCOptions::Precision::FP32));
     }

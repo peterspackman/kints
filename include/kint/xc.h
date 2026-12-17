@@ -164,6 +164,9 @@ public:
   double vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
              const std::vector<Matrix> &L) const;
 
+  // E_xc alone (V's products skipped), for the same densities as vxc.
+  double energy(const std::vector<Matrix> &D) const;
+
   // The precision of later calls (XCOptions::precision). The workspace is
   // sized at construction, so a plan made with FP64 stays FP64 (throws);
   // the others switch freely, e.g. to FP64 for a final energy.

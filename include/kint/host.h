@@ -306,8 +306,8 @@ public:
   // energy_density npoints, points in the constructor's order.
   double gradient(const std::vector<const double *> &D, double *function_terms, double *point_terms,
                   double *energy_density) const;
-  // E_xc of the same densities as vxc with every product in fp64 (V is
-  // formed and discarded).
+  // E_xc of the same densities as vxc with its products in fp64 (no
+  // potential).
   double energy_fp64(const std::vector<const double *> &D) const;
   // Electrons the grid integrates in the last density.
   double electrons() const;

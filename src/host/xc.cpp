@@ -103,7 +103,7 @@ double XC::energy_fp64(const std::vector<const double *> &D) const {
     ~Restore() { plan.set_precision(p); }
   } restore{*im.plan, im.plan->precision()};
   im.plan->set_precision(kint::XCOptions::Precision::FP64);
-  return im.plan->vxc(im.D, im.V);
+  return im.plan->energy(im.D);
 }
 
 double XC::gradient(const std::vector<const double *> &D, double *function_terms,

@@ -116,6 +116,13 @@ int main(int argc, char **argv) {
     std::printf("vxc %.1f ms  E_xc %.12f electrons %.8f\n", t.seconds() * 1e3, E,
                 plan.last_electrons());
   }
+  for (int r = 0; r < reps; ++r) {
+    ExecSpace().fence();
+    t.reset();
+    E = plan.energy(D);
+    ExecSpace().fence();
+    std::printf("energy %.1f ms  E_xc %.12f\n", t.seconds() * 1e3, E);
+  }
   if (grad)
     for (int r = 0; r < reps; ++r) {
       ExecSpace().fence();
