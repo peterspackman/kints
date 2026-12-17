@@ -35,6 +35,10 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
   const int *order;
   int *work;
   int nslab;
+  // several F columns per integral (see CosxEspLaunch): F_d = F + d fstride
+  // (leading dimension ldf), G_d = G + d gstride
+  int nd{1}, ldf{0};
+  size_t fstride{0}, gstride{0};
 
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
   using ListView =
@@ -103,6 +107,13 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
           C[d] = T(pd[d]);
           Cl[d] = T(pd[d] - double(C[d])); // zero in fp64
         }
+        if (nd > 1) {
+          for (int k = 0; k < nkeep; ++k) {
+            const PairEntry e = list(k);
+            point_multi(Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl);
+          }
+          return;
+        }
         int cur = -1;
         T Fa[NA], Ga[NA];
         for (int k = 0; k < nkeep; ++k) {
@@ -114,13 +125,13 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
               T f[NFA];
 #pragma unroll
               for (int i = 0; i < NFA; ++i)
-                f[i] = F[g + ld * size_t(e.fa + i)];
+                f[i] = F[g * (ldf != 0) + ldf * size_t(e.fa + i)];
               from_shell_functions<LA>(
                   PURE, [&](int i) { return f[i]; }, [&](int c, T v) { Fa[c] = v; });
             } else {
 #pragma unroll
               for (int i = 0; i < NFA; ++i)
-                Fa[i] = F[g + ld * size_t(e.fa + i)];
+                Fa[i] = F[g * (ldf != 0) + ldf * size_t(e.fa + i)];
             }
 #pragma unroll
             for (int i = 0; i < NA; ++i)
@@ -163,7 +174,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
       T f[NFB];
 #pragma unroll
       for (int j = 0; j < NFB; ++j) {
-        f[j] = F[g + ld * size_t(fb + j)];
+        f[j] = F[g * (ldf != 0) + ldf * size_t(fb + j)];
         Gold[j] = off ? G[g + ld * size_t(fb + j)] : T(0);
       }
       from_shell_functions<LB>(PURE, [&](int j) { return f[j]; }, [&](int c, T v) { Fb[c] = v; });
@@ -235,6 +246,63 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
     }
   }
 
+  // The pair's block at point g applied to every F column (OS and MD
+  // classes): G_d[a] += sum_b A_ab F_d[b], and the transpose off the diagonal.
+  KOKKOS_FORCEINLINE_FUNCTION void point_multi(T *G, int fa, int fb, int k0, int k1, int g,
+                                               const T *C, const T *Cl) const {
+    if constexpr (RYS) {
+      return;
+    } else {
+      T acc[NCA * NCB] = {};
+      for (int k = k0; k < k1; ++k) {
+        PrimPair<T> q;
+        T PC[3];
+        load_prim(k, C, Cl, q, PC);
+        potential_block<A, LA, LB, T>(boys_table, rys_table, q, PC, acc);
+      }
+      T tmp[NCA][NFB], blk[NFA][NFB];
+#pragma unroll
+      for (int ia = 0; ia < NCA; ++ia)
+        to_shell_functions<LB>(
+            PURE, [&](int k) { return acc[ia * NCB + k]; }, [&](int j, T v) { tmp[ia][j] = v; });
+#pragma unroll
+      for (int j = 0; j < NFB; ++j)
+        to_shell_functions<LA>(
+            PURE, [&](int k) { return tmp[k][j]; }, [&](int i, T v) { blk[i][j] = v; });
+      const bool off = fa != fb;
+      const size_t gf = size_t(g) * (ldf != 0);
+      for (int d = 0; d < nd; ++d) {
+        const T *Fd = F + d * fstride;
+        T *Gd = G + d * gstride;
+        T Fa[NFA], Fb[NFB];
+#pragma unroll
+        for (int i = 0; i < NFA; ++i)
+          Fa[i] = Fd[gf + ldf * size_t(fa + i)];
+#pragma unroll
+        for (int j = 0; j < NFB; ++j)
+          Fb[j] = Fd[gf + ldf * size_t(fb + j)];
+#pragma unroll
+        for (int i = 0; i < NFA; ++i) {
+          T v = T(0);
+#pragma unroll
+          for (int j = 0; j < NFB; ++j)
+            v += blk[i][j] * Fb[j];
+          Gd[g + ld * size_t(fa + i)] += v;
+        }
+        if (off) {
+#pragma unroll
+          for (int j = 0; j < NFB; ++j) {
+            T v = T(0);
+#pragma unroll
+            for (int i = 0; i < NFA; ++i)
+              v += blk[i][j] * Fa[i];
+            Gd[g + ld * size_t(fb + j)] += v;
+          }
+        }
+      }
+    }
+  }
+
   KOKKOS_FORCEINLINE_FUNCTION void point(T *G, int fa, int fb, int k0, int k1, int g, const T *C,
                                          const T *Cl, const T *Fa, T *Ga) const {
     // F and G of the second shell are loaded first: their latency overlaps
@@ -243,7 +311,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A> struct CosxEspKernel
     const bool off = fa != fb;
 #pragma unroll
     for (int j = 0; j < NFB; ++j) {
-      Fb[j] = F[g + ld * size_t(fb + j)];
+      Fb[j] = F[g * (ldf != 0) + ldf * size_t(fb + j)];
       Gold[j] = off ? G[g + ld * size_t(fb + j)] : T(0);
       Gb[j] = T(0);
     }

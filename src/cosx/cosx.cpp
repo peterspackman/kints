@@ -306,7 +306,8 @@ void COSXPlan::Impl::collocate(int g0, int np, double *X) const {
 }
 
 void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void *Fv, void *G,
-                               const detail::CosxScreen &sc, bool f32, double omega2) const {
+                               const detail::CosxScreen &sc, bool f32, double omega2,
+                               const detail::CosxMulti &multi) const {
   const auto &gd = grid.device();
   detail::CosxEspLaunch L{};
   L.gd = {gd.points.data(), gd.batch_offset.data(), gd.batch_sphere.data()};
@@ -328,7 +329,8 @@ void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void 
   L.ld = chunk_ld;
   L.nslab = nslab;
   L.max_batch = grid.max_batch_size();
-  L.slab = size_t(chunk_ld) * ao.nbf();
+  L.slab = multi.nd > 1 ? multi.slab : size_t(chunk_ld) * ao.nbf();
+  L.ldf = multi.ldf;
   L.thr = sc.thr;
   L.omega2 = omega2;
   L.pure = ao.pure();
@@ -338,18 +340,36 @@ void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void 
     L.cd = {cp.pa.data(),   cp.pb.data(),    cp.prim_off.data(),  cp.screen.data(),
             cp.prim.data(), cp.primf.data(), int(cp.pa.extent(0))};
     const size_t nbatch = size_t(grid.nbatches());
-    L.order = order.data() + c * nbatch;
+    L.order = multi.nd > 1 ? ident.data() : order.data() + c * nbatch;
     L.work = work.data() + c * nbatch * nslab;
     L.algo = detail::potential_algo_runtime(la, lb);
     Kokkos::Timer ct;
-    detail::dispatch_l<max_l_ao + 1>(la, [&](auto LA) {
-      detail::dispatch_l<LA() + 1>(lb, [&](auto LB) {
-        if (f32)
-          detail::launch_cosx_esp<LA(), LB(), float>(L);
-        else
-          detail::launch_cosx_esp<LA(), LB(), double>(L);
+    auto launch = [&](const detail::CosxEspLaunch &La) {
+      detail::dispatch_l<max_l_ao + 1>(la, [&](auto LA) {
+        detail::dispatch_l<LA() + 1>(lb, [&](auto LB) {
+          if (f32)
+            detail::launch_cosx_esp<LA(), LB(), float>(La);
+          else
+            detail::launch_cosx_esp<LA(), LB(), double>(La);
+        });
       });
-    });
+    };
+    // Rys classes contract per root and so take the columns one at a time
+    if (multi.nd > 1 && L.algo == detail::PotAlgo::Rys) {
+      const size_t es = f32 ? sizeof(float) : sizeof(double);
+      for (int d = 0; d < multi.nd; ++d) {
+        detail::CosxEspLaunch Ld = L;
+        Ld.nd = 1;
+        Ld.F = static_cast<const char *>(Fv) + d * multi.fstride * es;
+        Ld.G = static_cast<char *>(G) + d * multi.gstride * es;
+        launch(Ld);
+      }
+    } else {
+      L.nd = multi.nd;
+      L.fstride = multi.fstride;
+      L.gstride = multi.gstride;
+      launch(L);
+    }
     if (profile && std::getenv("KINT_PROFILE_CLASSES")) {
       ExecSpace().fence();
       std::printf("  esp (%d%d) pairs %6d  %8.3f ms\n", la, lb, int(cp.pa.extent(0)),
@@ -752,6 +772,159 @@ void COSXPlan::K(const Matrix &D, Matrix &K, bool incremental, double omega) con
                 "contract %.1f (%d points, %zu chunks)\n",
                 im.t.total * 1e3, im.t.collocation * 1e3, im.t.fock_f * 1e3, im.t.screen * 1e3,
                 im.t.esp * 1e3, im.t.contract * 1e3, im.grid.npoints(), im.chunk_batch.size() - 1);
+  }
+}
+
+void COSXPlan::K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double omega) const {
+  const auto &im = *m_impl;
+  const int nbf = im.ao.nbf(), nsh = im.ao.nshells(), nd = int(D.size());
+  K.resize(nd);
+  for (auto &k : K)
+    if (k.extent(0) != size_t(nbf) || k.extent(1) != size_t(nbf))
+      k = Matrix("kint::K", nbf, nbf);
+  const bool batched = device_build && nd > 1 &&
+                       im.opts.precision == COSXOptions::Precision::FP32 && im.opts.fp32_products;
+  if (!batched) {
+    for (int d = 0; d < nd; ++d)
+      this->K(D[d], K[d], false, omega);
+    return;
+  }
+  const int nbatch = im.grid.nbatches();
+  if (im.ident.extent(0) != size_t(nbatch)) {
+    im.ident = Kokkos::View<int *, MemSpace>("kint::cosx::ident", nbatch);
+    auto id = im.ident;
+    Kokkos::parallel_for(
+        "kint::cosx::iota", Range<>(0, nbatch), KOKKOS_LAMBDA(const int i) { id(i) = i; });
+  }
+  if (im.bws.capacity() == 0)
+    im.bws = Workspace(im.opts.workspace_limit);
+  Workspace &ws = im.bws;
+  const size_t nn = size_t(nbf) * nbf;
+  const int nslab = im.nslab;
+  // densities per pass and points per chunk: the per-density matrices
+  // (D, D_q, K in fp64, D_q and K in fp32) and per point X, X in fp32 and
+  // F and G slabs in fp32 for each density
+  const int max_batch = im.grid.max_batch_size();
+  int ng = std::min(nd, 32);
+  auto per_point = [&](int g) { return size_t(nbf) * (12 + 4 * size_t(g) * (1 + nslab)); };
+  auto fixed = [&](int g) {
+    return 3 * Workspace::bytes_for<double>(nn * g) + 2 * Workspace::bytes_for<float>(nn * g) +
+           (size_t(8) << 20);
+  };
+  while (ng > 1 && fixed(ng) + per_point(ng) * size_t(4 * max_batch) > ws.capacity())
+    ng /= 2;
+  const size_t room = ws.capacity() > fixed(ng) ? ws.capacity() - fixed(ng) : 0;
+  const int target = int(std::max<size_t>(max_batch, room / per_point(ng)));
+  const auto gemm_prec =
+      device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64;
+  const double npts = im.grid.npoints();
+  for (int d0 = 0; d0 < nd; d0 += ng) {
+    const int g = std::min(ng, nd - d0);
+    Workspace::Frame frame(ws);
+    auto Dall = ws.take<double>(nn * g);
+    auto Dq = ws.take<double>(nn * g);
+    auto Kt = ws.take<double>(nn * g);
+    auto Dqf = ws.take<float>(nn * g);
+    auto Ktf = ws.take<float>(nn * g);
+    for (int d = 0; d < g; ++d)
+      Kokkos::deep_copy(
+          Kokkos::View<double *, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+              Dall.data() + nn * d, nn),
+          Kokkos::View<const double *, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+              D[d0 + d].data(), nn));
+    if (im.Q.extent(0))
+      linalg::gemm(linalg::Op::N, linalg::Op::N, nbf, nbf * g, nbf, 1.0, im.Q.data(), nbf,
+                   Dall.data(), nbf, 0.0, Dq.data(), nbf, gemm_prec);
+    else
+      Kokkos::deep_copy(Dq, Dall);
+    detail::cosx_to_float(Dq.data(), Dqf.data(), nn * g);
+    Kokkos::deep_copy(Kt, 0.0);
+    auto carry = ws.take<double>(1);
+    Kokkos::deep_copy(carry, 0.0);
+    for (int b0 = 0; b0 < nbatch;) {
+      const int g0 = im.batch_offset_host[b0];
+      int b1 = b0 + 1;
+      while (b1 < nbatch && im.batch_offset_host[b1 + 1] - g0 <= target)
+        ++b1;
+      const int np = im.batch_offset_host[b1] - g0, nb = b1 - b0;
+      Workspace::Frame cf(ws);
+      auto X = ws.take<double>(size_t(np) * nbf);
+      auto Xf = ws.take<float>(size_t(np) * nbf);
+      const size_t slab1 = size_t(np) * nbf, slab = slab1 * g;
+      auto Ff = ws.take<float>(slab);
+      auto Gf = ws.take<float>(slab * nslab);
+      auto nFd = ws.take<float>(size_t(nb) * nsh * g);
+      auto nF = ws.take<float>(size_t(nb) * nsh);
+      auto hist = ws.take<double>(size_t(nb) * detail::COSX_NBIN);
+      auto tot = ws.take<double>(detail::COSX_NBIN);
+      auto sel = ws.take<int>(1);
+      im.collocate(g0, np, X.data());
+      detail::cosx_to_float(X.data(), Xf.data(), slab1);
+      linalg::gemm(linalg::Op::N, linalg::Op::N, np, nbf * g, nbf, 1.0f, Xf.data(), np,
+                   Dqf.data(), nbf, 0.0f, Ff.data(), np);
+      // the screen on the largest F of the densities
+      for (int d = 0; d < g; ++d) {
+        detail::BatchShellNormKernel<float> mk{im.ao.device(), im.ao.pure(),
+                                               im.grid.device().batch_offset, b0, g0, np, nsh,
+                                               Ff.data() + slab1 * d,
+                                               nFd.data() + size_t(nb) * nsh * d};
+        Kokkos::parallel_for("kint::cosx::normF",
+                             Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {nb, nsh}),
+                             mk);
+      }
+      {
+        const float *a = nFd.data();
+        float *m = nF.data();
+        const size_t n1 = size_t(nb) * nsh;
+        Kokkos::parallel_for(
+            "kint::cosx::normF_max", Range<>(0, n1), KOKKOS_LAMBDA(const size_t i) {
+              float v = a[i];
+              for (int d = 1; d < g; ++d)
+                v = Kokkos::fmax(v, a[i + n1 * d]);
+              m[i] = v;
+            });
+      }
+      const auto &gd = im.grid.device();
+      Kokkos::deep_copy(hist, 0.0);
+      for (const auto &cp : im.pairs)
+        detail::cosx_histogram({cp.pa.data(), cp.pb.data(), cp.prim_off.data(), cp.screen.data(),
+                                cp.prim.data(), cp.primf.data(), int(cp.pa.extent(0))},
+                               gd.batch_sphere.data(), b0, nb, nsh, nF.data(), hist.data());
+      const double tg = im.opts.tolerance / im.xnorm;
+      detail::cosx_select(hist.data(), nb, tg * tg * np / npts, tot.data(), carry.data(),
+                          sel.data());
+      detail::CosxScreen sc;
+      sc.nF = nF.data();
+      sc.sel = sel.data();
+      Kokkos::deep_copy(Gf, 0.0f);
+      detail::CosxMulti m;
+      m.nd = g;
+      m.ldf = np;
+      m.fstride = slab1;
+      m.gstride = slab1;
+      m.slab = slab;
+      im.esp_chunk(b0, nb, g0, np, Ff.data(), Gf.data(), sc, true, omega * omega, m);
+      if (nslab > 1)
+        detail::cosx_sum_slabs(Gf.data(), slab, nslab);
+      linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf * g, np, 1.0f, Xf.data(), np, Gf.data(),
+                   np, 0.0f, Ktf.data(), nbf);
+      double *kt = Kt.data();
+      const float *kf = Ktf.data();
+      Kokkos::parallel_for(
+          "kint::cosx::add_chunk", Range<>(0, nn * g),
+          KOKKOS_LAMBDA(const size_t i) { kt[i] += double(kf[i]); });
+      b0 = b1;
+    }
+    for (int d = 0; d < g; ++d) {
+      auto Kd = K[d0 + d];
+      const double *kt = Kt.data() + nn * d;
+      Kokkos::parallel_for(
+          "kint::cosx::symmetrise",
+          Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {nbf, nbf}),
+          KOKKOS_LAMBDA(const int i, const int j) {
+            Kd(i, j) = 0.5 * (kt[i + size_t(nbf) * j] + kt[j + size_t(nbf) * i]);
+          });
+    }
   }
 }
 

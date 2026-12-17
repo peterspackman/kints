@@ -33,6 +33,10 @@ void run_cosx_esp_algo(const CosxEspLaunch &a) {
   k.b0 = a.b0;
   k.g0 = a.g0;
   k.ld = a.ld;
+  k.ldf = a.ldf < 0 ? a.ld : a.ldf;
+  k.nd = a.nd;
+  k.fstride = a.fstride;
+  k.gstride = a.gstride;
   k.thr = a.thr;
   k.omega2 = a.omega2;
   k.order = a.order;

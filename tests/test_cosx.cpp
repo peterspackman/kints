@@ -191,6 +191,27 @@ TEST_CASE("COSX K against exact exchange", "[cosx]") {
       const double ep = diff(Kp, K);
       std::printf("pure=%d fp32 integrals and products vs fp64 %.2e\n", pure, ep);
       CHECK(ep < 1e-5);
+      // several densities at once: the same operator on each
+      {
+        std::vector<Matrix> Ds, Ks;
+        for (int d = 0; d < 3; ++d) {
+          Matrix Dd("Dd", D.extent(0), D.extent(1));
+          auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, D);
+          for (size_t i = 0; i < h.extent(0); ++i)
+            for (size_t j = 0; j < h.extent(1); ++j)
+              h(i, j) *= 1.0 + 0.3 * d + 0.01 * double((i + j) % 5);
+          Kokkos::deep_copy(Dd, h);
+          Ds.push_back(Dd);
+        }
+        pp.K(Ds, Ks);
+        for (int d = 0; d < 3; ++d) {
+          Matrix K1;
+          pp.K(Ds[d], K1);
+          const double eb = diff(Ks[d], K1);
+          std::printf("pure=%d batched K density %d vs single %.2e\n", pure, d, eb);
+          CHECK(eb < 1e-5);
+        }
+      }
     }
     prev = e;
   }

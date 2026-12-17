@@ -154,12 +154,15 @@ void JK::K_cosx(const double *D, double *Kout, bool incremental, double omega) c
 void JK::K_cosx_response(const std::vector<const double *> &D, const std::vector<double *> &K,
                          bool fp32, double omega) const {
   auto &c = const_cast<Impl &>(*m_impl).cosx_plan(m_impl->level, fp32 ? 1 : 0);
-  m_impl->ensure_out();
+  const int n = m_impl->ao.nbf();
+  std::vector<kint::Matrix> Dd(D.size()), Kd;
   for (size_t k = 0; k < D.size(); ++k) {
-    m_impl->upload(D[k], m_impl->in, m_impl->ao.nbf());
-    c.plan->K(m_impl->in, m_impl->out, false, omega);
-    m_impl->download(m_impl->out, K[k]);
+    Dd[k] = kint::Matrix(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::D"), n, n);
+    Kokkos::deep_copy(Dd[k], ConstHostMatrix(D[k], n, n));
   }
+  c.plan->K(Dd, Kd, omega);
+  for (size_t k = 0; k < D.size(); ++k)
+    Kokkos::deep_copy(HostMatrix(K[k], n, n), Kd[k]);
 }
 
 void JK::cosx_gradient(const std::vector<const double *> &D, double threshold, double *grad,

@@ -80,6 +80,12 @@ struct CosxEspLaunch {
   PotAlgo algo;
   const int *order; // this class's launch order, [nbatch]
   int *work;        // this class's per-(batch, segment) counts, [nbatch][nslab]
+  // nd F columns sharing each integral (device, non-Rys classes; else 1):
+  // F_d = F + d fstride with leading dimension ldf (0: the same F at every
+  // point), G_d = G + d gstride with leading dimension ld
+  int nd{1};
+  int ldf{-1}; // -1: ld
+  size_t fstride{0}, gstride{0};
 };
 
 // The K screen's histogram: bin i holds the items whose bound b has

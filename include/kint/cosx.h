@@ -7,6 +7,7 @@
 #include <kint/basis.h>
 #include <kint/grid.h>
 #include <memory>
+#include <vector>
 
 namespace kint {
 
@@ -45,6 +46,11 @@ public:
   // long-range operator erf(omega r12) / r12 in place of 1 / r12 (the
   // Coulomb screening bounds it).
   void K(const Matrix &D, Matrix &K, bool incremental = false, double omega = 0.0) const;
+  // K of several symmetric densities (full builds), each integral applied
+  // to all of them on device backends under FP32 with fp32_products (else
+  // one K after another). The screen is the single build's, on the largest
+  // F of the densities.
+  void K(const std::vector<Matrix> &D, std::vector<Matrix> &K, double omega = 0.0) const;
 
   // Gradient of sum_s tr(D_s K[D_s]) for symmetric densities D_s, with the
   // grid's points moving with their atoms (partition weights included) and
