@@ -293,16 +293,13 @@ TEST_CASE("XC response against finite differences of the potential", "[xc][kerne
       XCOptions o;
       o.chunk_points = 900;
       o.basis_threshold = 1e-14;
-      o.precision = prec;
       XCPlan plan(basis, grid, xc::Functional(fc.c), o);
       REQUIRE(plan.nchunks() > 1);
-      plan.set_response_orbitals(upload(Co, n, no));
+      plan.set_response_orbitals(upload(Co, n, no), prec);
       Matrix G;
       plan.response(upload(Cx, n, no * nd), G);
       const auto g = download(G);
-      XCOptions o64 = o;
-      o64.precision = XCOptions::Precision::FP64;
-      XCPlan ref(basis, grid, xc::Functional(fc.c), o64);
+      const XCPlan &ref = plan;
       const double h = 1e-4;
       double worst = 0, scale = 0;
       for (int k = 0; k < nd; ++k) {

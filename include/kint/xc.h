@@ -193,9 +193,11 @@ public:
   // Cx = [Cx_0 ... Cx_{nd-1}] (nbf x nocc nd) the perturbed densities
   // D1_k = Cx_k C_o^T + C_o Cx_k^T, and G_k = V1_k C_o (G nbf x nocc nd,
   // allocated if not that shape), V1_k the change of V_xc to first order in
-  // D1_k. A VV10 term's response is not included. In the plan's precision:
-  // FP64, or else fp32 products (~1e-7 relative, for iterative solvers).
-  void set_response_orbitals(const Matrix &Co);
+  // D1_k. A VV10 term's response is not included. Precision: of the
+  // response calls, FP64 or else fp32 products (~1e-7 relative, for
+  // iterative solvers), independent of the plan's.
+  void set_response_orbitals(const Matrix &Co,
+                             XCOptions::Precision precision = XCOptions::Precision::FP64);
   void response(const Matrix &Cx, Matrix &G) const;
 
   int nchunks() const;
@@ -215,7 +217,6 @@ public:
   const Timings &last_timings() const;
 
 private:
-  template <typename T> void response_impl(const Matrix &Cx, Matrix &G) const;
   struct Impl;
   std::unique_ptr<Impl> m_impl;
 };

@@ -72,6 +72,7 @@ struct XCPlan::Impl {
   // closed-shell response: the ground state's orbitals, and per point (chunk
   // order) grad rho0, vsigma and the kernel
   Matrix r_Co;
+  XCOptions::Precision r_prec{XCOptions::Precision::FP64};
   Kokkos::View<double *, MemSpace> r_grad, r_vsigma, r_v2;
   mutable Workspace rws;
 
@@ -794,8 +795,9 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
   return E;
 }
 
-void XCPlan::set_response_orbitals(const Matrix &Co) {
+void XCPlan::set_response_orbitals(const Matrix &Co, XCOptions::Precision precision) {
   auto &im = *m_impl;
+  im.r_prec = precision;
   const int nbf = im.ao.nbf(), no = int(Co.extent(1));
   if (Co.extent(0) != size_t(nbf))
     throw std::invalid_argument("kint::XCPlan::set_response_orbitals: C_o is not nbf rows");
@@ -886,29 +888,50 @@ void XCPlan::set_response_orbitals(const Matrix &Co) {
   ExecSpace().fence();
 }
 
-void XCPlan::response(const Matrix &Cx, Matrix &G) const {
-  const auto &im = *m_impl;
-  const int nbf = im.ao.nbf();
-  const int no = int(im.r_Co.extent(1));
-  if (im.r_Co.extent(0) != size_t(nbf))
-    throw std::logic_error("kint::XCPlan::response: set_response_orbitals first");
-  if (Cx.extent(0) != size_t(nbf) || no == 0 || Cx.extent(1) % no != 0)
-    throw std::invalid_argument("kint::XCPlan::response: Cx is not nbf x nocc nd");
-  const int nd = int(Cx.extent(1)) / no;
-  if (G.extent(0) != size_t(nbf) || G.extent(1) != Cx.extent(1))
-    G = Matrix("kint::xc::response_G", nbf, Cx.extent(1));
-  else
-    Kokkos::deep_copy(G, 0.0);
-  if (nd == 0)
-    return;
-  if (im.opts.precision == XCOptions::Precision::FP64)
-    response_impl<double>(Cx, G);
-  else
-    response_impl<float>(Cx, G);
-}
+namespace {
 
-template <typename T> void XCPlan::response_impl(const Matrix &Cx, Matrix &G) const {
-  const auto &im = *m_impl;
+// out[i + nf j] = M(fm[i], c0 + j)
+template <typename T> struct GatherColumns {
+  Matrix M;
+  const int *fm;
+  int nf, c0;
+  T *out;
+  KINT_FN void operator()(const int i, const int j) const {
+    out[i + size_t(nf) * j] = T(M(fm[i], c0 + j));
+  }
+};
+struct AddToDouble {
+  double *acc;
+  const float *x;
+  bool first;
+  KINT_FN void operator()(const size_t i) const { acc[i] = (first ? 0.0 : acc[i]) + double(x[i]); }
+};
+// vt_k = V_k + V_k^T for the nf x nf blocks k
+template <typename T> struct SymmetriseBlocks {
+  const double *v;
+  int nf;
+  T *vt;
+  KINT_FN void operator()(const int i, const int jk) const {
+    const int j = jk % nf, k = jk / nf;
+    const size_t b = size_t(nf) * nf * k;
+    vt[b + i + size_t(nf) * j] = T(v[b + i + size_t(nf) * j] + v[b + j + size_t(nf) * i]);
+  }
+};
+// G(fm[i], c0 + no k + o) += Gt[o + no (i + nf k)]
+template <typename T> struct ScatterTransposed {
+  Matrix G;
+  const T *gt;
+  const int *fm;
+  int nf, no, c0;
+  KINT_FN void operator()(const int o, const int ik) const {
+    const int i = ik % nf, k = ik / nf;
+    G(fm[i], c0 + no * k + o) += double(gt[o + size_t(no) * ik]);
+  }
+};
+
+// XCPlan::response in T (the products' type); Impl deduced (private to XCPlan).
+template <typename T, typename Impl>
+void response_impl(const Impl &im, const Matrix &Cx, Matrix &G) {
   const int no = int(im.r_Co.extent(1));
   const int nd = int(Cx.extent(1)) / no;
   const bool gga = im.gga, mgga = im.mgga;
@@ -939,9 +962,9 @@ template <typename T> void XCPlan::response_impl(const Matrix &Cx, Matrix &G) co
     const int np = c.np, nf = c.nf, ldx = nq * np, ldf = nqf * np;
     const double *cp = im.pts.data() + 4 * size_t(c.g0);
     const int *fm = im.fmap.data() + c.f0;
-    auto X = im.rws.take<T>(size_t(ldx) * nf);
-    auto Col = im.rws.take<T>(size_t(nf) * no);
-    auto Yo = im.rws.take<T>(size_t(ldx) * no);
+    auto X = im.rws.template take<T>(size_t(ldx) * nf);
+    auto Col = im.rws.template take<T>(size_t(nf) * no);
+    auto Yo = im.rws.template take<T>(size_t(ldx) * no);
     // perturbations per pass: what fits the rest of the workspace
     const size_t per_k =
         Workspace::bytes_for<T>(size_t(nf) * no) + Workspace::bytes_for<T>(size_t(ldx) * no) +
@@ -953,10 +976,8 @@ template <typename T> void XCPlan::response_impl(const Matrix &Cx, Matrix &G) co
     if (nkmax < 1)
       throw std::runtime_error("kint::XCPlan::response: workspace too small for a chunk");
     {
-      T *col = Col.data();
-      Kokkos::parallel_for(
-          "kint::xc::response_gather", rect(nf, no),
-          KOKKOS_LAMBDA(const int i, const int j) { col[i + size_t(nf) * j] = T(C(fm[i], j)); });
+      Kokkos::parallel_for("kint::xc::response_gather", rect(nf, no),
+                           GatherColumns<T>{C, fm, nf, 0, Col.data()});
       auto launch = [&](auto k) {
         Kokkos::parallel_for("kint::xc::collocation", rect(np, c.nsh), k);
       };
@@ -972,20 +993,16 @@ template <typename T> void XCPlan::response_impl(const Matrix &Cx, Matrix &G) co
     for (int k0 = 0; k0 < nd; k0 += nkmax) {
       Workspace::Frame group(im.rws);
       const int nk = std::min(nkmax, nd - k0);
-      auto Cxl = im.rws.take<T>(size_t(nf) * no * nk);
-      auto Yx = im.rws.take<T>(size_t(ldx) * no * nk);
-      auto W = im.rws.take<T>(size_t(ldf) * nf * nk);
-      auto coef = im.rws.take<T>(size_t(np) * NC * nk);
-      auto Vl = im.rws.take<double>(size_t(nf) * nf * nk);
-      auto Vt = im.rws.take<T>(size_t(nf) * nf * nk);
-      auto Gt = im.rws.take<T>(size_t(no) * nf * nk);
+      auto Cxl = im.rws.template take<T>(size_t(nf) * no * nk);
+      auto Yx = im.rws.template take<T>(size_t(ldx) * no * nk);
+      auto W = im.rws.template take<T>(size_t(ldf) * nf * nk);
+      auto coef = im.rws.template take<T>(size_t(np) * NC * nk);
+      auto Vl = im.rws.template take<double>(size_t(nf) * nf * nk);
+      auto Vt = im.rws.template take<T>(size_t(nf) * nf * nk);
+      auto Gt = im.rws.template take<T>(size_t(no) * nf * nk);
       {
-        T *cx = Cxl.data();
-        const int c0 = k0 * no;
-        Kokkos::parallel_for(
-            "kint::xc::response_gather", rect(nf, no * nk), KOKKOS_LAMBDA(const int i, const int j) {
-              cx[i + size_t(nf) * j] = T(Cx(fm[i], c0 + j));
-            });
+        Kokkos::parallel_for("kint::xc::response_gather", rect(nf, no * nk),
+                             GatherColumns<T>{Cx, fm, nf, k0 * no, Cxl.data()});
       }
       gemm(linalg::Op::N, linalg::Op::N, ldx, no * nk, nf, X.data(), ldx, Cxl.data(), nf,
            Yx.data(), ldx);
@@ -1009,7 +1026,7 @@ template <typename T> void XCPlan::response_impl(const Matrix &Cx, Matrix &G) co
       // V1 = X^T W (+ transpose below)
       double *vl = Vl.data();
       if constexpr (fp32) {
-        auto Vf = im.rws.take<float>(size_t(nf) * nf * nk);
+        auto Vf = im.rws.template take<float>(size_t(nf) * nf * nk);
         const float *vf = Vf.data();
         const size_t nv = size_t(nf) * nf * nk;
         for (int p0 = 0; p0 < ldf; p0 += kb) {
@@ -1017,41 +1034,49 @@ template <typename T> void XCPlan::response_impl(const Matrix &Cx, Matrix &G) co
           linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * nk, kn, 1.0f, X.data() + p0, ldx,
                        W.data() + p0, ldf, 0.0f, Vf.data(), nf);
           const bool first = p0 == 0;
-          Kokkos::parallel_for(
-              "kint::xc::to_double", Range<>(0, nv),
-              KOKKOS_LAMBDA(const size_t i) { vl[i] = (first ? 0.0 : vl[i]) + double(vf[i]); });
+          Kokkos::parallel_for("kint::xc::to_double", Range<>(0, nv), AddToDouble{vl, vf, first});
         }
       } else {
         linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * nk, ldf, 1.0, X.data(), ldx, W.data(),
                      ldf, 0.0, Vl.data(), nf, prec);
       }
       {
-        T *vt = Vt.data();
-        Kokkos::parallel_for(
-            "kint::xc::response_symmetrise", rect(nf, nf * nk),
-            KOKKOS_LAMBDA(const int i, const int jk) {
-              const int j = jk % nf, k = jk / nf;
-              const size_t b = size_t(nf) * nf * k;
-              vt[b + i + size_t(nf) * j] = T(vl[b + i + size_t(nf) * j] + vl[b + j + size_t(nf) * i]);
-            });
+        Kokkos::parallel_for("kint::xc::response_symmetrise", rect(nf, nf * nk),
+                             SymmetriseBlocks<T>{vl, nf, Vt.data()});
       }
       // G_k^T = C_o^T V1_k, all k at once
       gemm(linalg::Op::T, linalg::Op::N, no, nf * nk, nf, Col.data(), nf, Vt.data(), nf, Gt.data(),
            no);
       {
-        const T *gt = Gt.data();
-        Matrix Gm = G;
-        const int c0 = k0 * no;
-        Kokkos::parallel_for(
-            "kint::xc::response_scatter", rect(no, nf * nk),
-            KOKKOS_LAMBDA(const int o, const int ik) {
-              const int i = ik % nf, k = ik / nf;
-              Gm(fm[i], c0 + no * k + o) += double(gt[o + size_t(no) * ik]);
-            });
+        Kokkos::parallel_for("kint::xc::response_scatter", rect(no, nf * nk),
+                             ScatterTransposed<T>{G, Gt.data(), fm, nf, no, k0 * no});
       }
     }
   }
   ExecSpace().fence();
+}
+
+} // namespace
+
+void XCPlan::response(const Matrix &Cx, Matrix &G) const {
+  const auto &im = *m_impl;
+  const int nbf = im.ao.nbf();
+  const int no = int(im.r_Co.extent(1));
+  if (im.r_Co.extent(0) != size_t(nbf))
+    throw std::logic_error("kint::XCPlan::response: set_response_orbitals first");
+  if (Cx.extent(0) != size_t(nbf) || no == 0 || Cx.extent(1) % no != 0)
+    throw std::invalid_argument("kint::XCPlan::response: Cx is not nbf x nocc nd");
+  const int nd = int(Cx.extent(1)) / no;
+  if (G.extent(0) != size_t(nbf) || G.extent(1) != Cx.extent(1))
+    G = Matrix("kint::xc::response_G", nbf, Cx.extent(1));
+  else
+    Kokkos::deep_copy(G, 0.0);
+  if (nd == 0)
+    return;
+  if (im.r_prec == XCOptions::Precision::FP64)
+    response_impl<double>(im, Cx, G);
+  else
+    response_impl<float>(im, Cx, G);
 }
 
 XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {

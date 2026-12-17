@@ -311,6 +311,11 @@ public:
   double energy_fp64(const std::vector<const double *> &D) const;
   // Electrons the grid integrates in the last density.
   double electrons() const;
+  // The closed-shell CPHF's XC response (XCPlan::set_response_orbitals and
+  // response): C_o n x nocc, then for nd perturbations Cx and G n x nocc nd,
+  // column-major host arrays, G_k = V1_k C_o. fp32: fp32 products.
+  void set_response_orbitals(const double *Co, int nocc, bool fp32);
+  void response(const double *Cx, int nd, double *G) const;
 
 private:
   struct Impl;

@@ -22,6 +22,8 @@ struct XC::Impl {
   kint::MolecularGrid grid;
   std::unique_ptr<kint::XCPlan> plan;
   mutable std::vector<kint::Matrix> D, V, L;
+  mutable kint::Matrix Cx, G;
+  int nocc{0};
   // Copies the host densities (n x n each) into D.
   void upload(const std::vector<const double *> &Dh) const {
     const int n = ao.nbf(), ns = int(Dh.size());
@@ -118,5 +120,28 @@ double XC::gradient(const std::vector<const double *> &D, double *function_terms
 }
 
 double XC::electrons() const { return m_impl->plan->last_electrons(); }
+
+void XC::set_response_orbitals(const double *Co, int nocc, bool fp32) {
+  auto &im = *m_impl;
+  const int n = im.ao.nbf();
+  kint::Matrix C(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::Co"), n, nocc);
+  if (nocc > 0)
+    Kokkos::deep_copy(C, ConstHostMatrix(Co, n, nocc));
+  im.nocc = nocc;
+  im.plan->set_response_orbitals(C, fp32 ? kint::XCOptions::Precision::FP32
+                                         : kint::XCOptions::Precision::FP64);
+}
+
+void XC::response(const double *Cx, int nd, double *G) const {
+  auto &im = *m_impl;
+  const int n = im.ao.nbf(), m = im.nocc * nd;
+  if (im.Cx.extent(0) != size_t(n) || im.Cx.extent(1) != size_t(m))
+    im.Cx = kint::Matrix(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::Cx"), n, m);
+  if (m == 0)
+    return;
+  Kokkos::deep_copy(im.Cx, ConstHostMatrix(Cx, n, m));
+  im.plan->response(im.Cx, im.G);
+  Kokkos::deep_copy(HostMatrix(G, n, m), im.G);
+}
 
 } // namespace kint::host
