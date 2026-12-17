@@ -91,6 +91,14 @@ public:
   // The same for LDA and GGA functionals; throws std::logic_error for MGGA.
   void evaluate(int n, bool polarized, const double *rho, const double *sigma, double *exc,
                 double *vrho, double *vsigma) const;
+  // The XC kernel: second derivatives of n eps in the inputs of the
+  // functional's family, kernel_size per point, the upper triangle row by
+  // row over (rho, sigma, tau) unpolarized and (rho_a, rho_b, sigma_aa,
+  // sigma_ab, sigma_bb, tau_a, tau_b) polarized (sigma and tau as the
+  // family takes them). Inputs as evaluate; v2 on MemSpace.
+  void kernel(int n, bool polarized, const double *rho, const double *sigma, const double *tau,
+              double *v2) const;
+  int kernel_size(bool polarized) const;
 
 private:
   std::vector<Component> m_terms;

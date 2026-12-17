@@ -218,6 +218,30 @@ void Functional::evaluate(int n, bool polarized, const double *rho, const double
   }
 }
 
+void Functional::kernel(int n, bool polarized, const double *rho, const double *sigma,
+                        const double *tau, double *v2) const {
+  const detail::xc::Terms t = detail::xc::terms_of(m_terms);
+  namespace D = detail::xc;
+  switch (m_family) {
+  case Family::LDA:
+    polarized ? D::evaluate_kernel<true, Family::LDA>(t, n, rho, sigma, tau, v2)
+              : D::evaluate_kernel<false, Family::LDA>(t, n, rho, sigma, tau, v2);
+    break;
+  case Family::GGA:
+    polarized ? D::evaluate_kernel<true, Family::GGA>(t, n, rho, sigma, tau, v2)
+              : D::evaluate_kernel<false, Family::GGA>(t, n, rho, sigma, tau, v2);
+    break;
+  case Family::MGGA:
+    polarized ? D::evaluate_kernel<true, Family::MGGA>(t, n, rho, sigma, tau, v2)
+              : D::evaluate_kernel<false, Family::MGGA>(t, n, rho, sigma, tau, v2);
+    break;
+  }
+}
+
+int Functional::kernel_size(bool polarized) const {
+  return detail::xc::kernel_size(polarized, m_family);
+}
+
 void Functional::evaluate(int n, bool polarized, const double *rho, const double *sigma,
                           double *exc, double *vrho, double *vsigma) const {
   if (m_family == Family::MGGA)

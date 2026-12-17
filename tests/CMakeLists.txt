@@ -9,13 +9,13 @@ CPMAddPackage(
 CPMAddPackage(
   NAME Libxc
   URL "https://gitlab.com/libxc/libxc/-/archive/6.2.2/libxc-6.2.2.tar.gz"
-  OPTIONS "BUILD_TESTING OFF" "ENABLE_XHOST OFF" "BUILD_SHARED_LIBS OFF" "DISABLE_FXC ON"
+  OPTIONS "BUILD_TESTING OFF" "ENABLE_XHOST OFF" "BUILD_SHARED_LIBS OFF" "DISABLE_FXC OFF"
           "CMAKE_POLICY_VERSION_MINIMUM 3.5")
 if(TARGET cint)
   target_compile_options(cint PRIVATE -Wno-implicit-function-declaration)
 endif()
 
-set(KINT_TEST_SOURCES test_main.cpp test_reference.cpp test_linalg.cpp test_df.cpp test_ozaki.cpp test_cosx.cpp test_rys.cpp test_ecp.cpp test_gradients.cpp test_xc.cpp test_xc_gradient.cpp)
+set(KINT_TEST_SOURCES test_main.cpp test_reference.cpp test_linalg.cpp test_df.cpp test_ozaki.cpp test_cosx.cpp test_rys.cpp test_ecp.cpp test_gradients.cpp test_xc.cpp test_xc_gradient.cpp test_xc_kernel.cpp)
 kint_device_sources(${KINT_TEST_SOURCES})
 add_executable(kint_tests ${KINT_TEST_SOURCES})
 target_link_libraries(kint_tests PRIVATE kint kint::host Catch2::Catch2 cint xc)

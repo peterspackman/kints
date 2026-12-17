@@ -36,6 +36,25 @@ template <bool POL, kint::xc::Family FAM>
 void evaluate(const Terms &t, int n, const double *rho, const double *sigma, const double *tau,
               double *exc, double *vrho, double *vsigma, double *vtau);
 
+// The second derivatives of n eps (the XC kernel) at n points: per point
+// the packed upper triangle, row by row, over the inputs of family FAM in
+// make_vars' order (unpolarized rho, sigma, tau; polarized rho_a, rho_b,
+// sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b), kernel_size of them.
+template <bool POL, kint::xc::Family FAM>
+void evaluate_kernel(const Terms &t, int n, const double *rho, const double *sigma,
+                     const double *tau, double *v2);
+
+KINT_FN constexpr int kernel_inputs(bool pol, kint::xc::Family fam) {
+  const int ns = pol ? 2 : 1, ng = pol ? 3 : 1;
+  return fam == kint::xc::Family::MGGA ? ns + ng + ns
+         : fam == kint::xc::Family::GGA ? ns + ng
+                                        : ns;
+}
+KINT_FN constexpr int kernel_size(bool pol, kint::xc::Family fam) {
+  const int m = kernel_inputs(pol, fam);
+  return m * (m + 1) / 2;
+}
+
 // LDA or GGA
 template <bool POL, bool GGA>
 void evaluate(const Terms &t, int n, const double *rho, const double *sigma, double *exc,

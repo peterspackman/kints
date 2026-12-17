@@ -123,6 +123,144 @@ template <int N> KINT_FN Dual<N> pow53(const Dual<N> &a) {
 template <class T> KINT_FN T m_max(const T &a, const T &b) { return a.v > b.v ? a : b; }
 template <class T> KINT_FN T m_min(const T &a, const T &b) { return a.v > b.v ? b : a; }
 
+template <int N> KINT_FN void seed(Dual<N> &a, int i) { a.d[i] = 1.0; }
+
+// Value, N first and the N(N+1)/2 second derivatives (packed upper triangle,
+// row by row): the second-order counterpart of Dual, for the functional's
+// Hessian in its inputs (the XC kernel).
+template <int N> struct Dual2 {
+  static constexpr int NH = N * (N + 1) / 2;
+  double v{0};
+  double d[N]{};
+  double h[NH]{};
+  KINT_FN Dual2() = default;
+  KINT_FN Dual2(double x) : v(x) {}
+};
+
+template <int N> KINT_FN void seed(Dual2<N> &a, int i) { a.d[i] = 1.0; }
+
+// f(a) given f, f' and f'' at a.v
+template <int N> KINT_FN Dual2<N> lift(const Dual2<N> &a, double f, double df, double d2f) {
+  Dual2<N> r(f);
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    r.d[i] = df * a.d[i];
+  int k = 0;
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+#pragma unroll
+    for (int j = i; j < N; ++j, ++k)
+      r.h[k] = df * a.h[k] + d2f * a.d[i] * a.d[j];
+  return r;
+}
+
+template <int N> KINT_FN Dual2<N> operator+(const Dual2<N> &a, const Dual2<N> &b) {
+  Dual2<N> r(a.v + b.v);
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    r.d[i] = a.d[i] + b.d[i];
+#pragma unroll
+  for (int k = 0; k < Dual2<N>::NH; ++k)
+    r.h[k] = a.h[k] + b.h[k];
+  return r;
+}
+template <int N> KINT_FN Dual2<N> operator-(const Dual2<N> &a) {
+  Dual2<N> r(-a.v);
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    r.d[i] = -a.d[i];
+#pragma unroll
+  for (int k = 0; k < Dual2<N>::NH; ++k)
+    r.h[k] = -a.h[k];
+  return r;
+}
+template <int N> KINT_FN Dual2<N> operator-(const Dual2<N> &a, const Dual2<N> &b) {
+  return a + (-b);
+}
+template <int N> KINT_FN Dual2<N> operator*(const Dual2<N> &a, const Dual2<N> &b) {
+  Dual2<N> r(a.v * b.v);
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    r.d[i] = a.d[i] * b.v + a.v * b.d[i];
+  int k = 0;
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+#pragma unroll
+    for (int j = i; j < N; ++j, ++k)
+      r.h[k] = a.h[k] * b.v + a.v * b.h[k] + a.d[i] * b.d[j] + a.d[j] * b.d[i];
+  return r;
+}
+template <int N> KINT_FN Dual2<N> operator*(const Dual2<N> &a, double b) {
+  Dual2<N> r(a.v * b);
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    r.d[i] = a.d[i] * b;
+#pragma unroll
+  for (int k = 0; k < Dual2<N>::NH; ++k)
+    r.h[k] = a.h[k] * b;
+  return r;
+}
+template <int N> KINT_FN Dual2<N> operator*(double b, const Dual2<N> &a) { return a * b; }
+template <int N> KINT_FN Dual2<N> operator+(const Dual2<N> &a, double b) {
+  Dual2<N> r = a;
+  r.v += b;
+  return r;
+}
+template <int N> KINT_FN Dual2<N> operator+(double b, const Dual2<N> &a) { return a + b; }
+template <int N> KINT_FN Dual2<N> operator-(const Dual2<N> &a, double b) { return a + (-b); }
+template <int N> KINT_FN Dual2<N> operator-(double b, const Dual2<N> &a) { return (-a) + b; }
+template <int N> KINT_FN Dual2<N> operator/(double a, const Dual2<N> &b) {
+  const double q = a / b.v, ib = 1.0 / b.v;
+  return lift(b, q, -q * ib, 2.0 * q * ib * ib);
+}
+template <int N> KINT_FN Dual2<N> operator/(const Dual2<N> &a, const Dual2<N> &b) {
+  return a * (1.0 / b);
+}
+template <int N> KINT_FN Dual2<N> operator/(const Dual2<N> &a, double b) { return a * (1.0 / b); }
+template <int N> KINT_FN Dual2<N> &operator+=(Dual2<N> &a, const Dual2<N> &b) {
+  return a = a + b;
+}
+
+template <int N> KINT_FN Dual2<N> log(const Dual2<N> &a) {
+  const double i = 1.0 / a.v;
+  return lift(a, Kokkos::log(a.v), i, -i * i);
+}
+template <int N> KINT_FN Dual2<N> exp(const Dual2<N> &a) {
+  const double e = Kokkos::exp(a.v);
+  return lift(a, e, e, e);
+}
+template <int N> KINT_FN Dual2<N> sqrt(const Dual2<N> &a) {
+  const double s = Kokkos::sqrt(a.v);
+  return lift(a, s, 0.5 / s, -0.25 / (s * a.v));
+}
+template <int N> KINT_FN Dual2<N> cbrt(const Dual2<N> &a) {
+  const double c = Kokkos::cbrt(a.v), d = c / (3.0 * a.v);
+  return lift(a, c, d, -2.0 * d / (3.0 * a.v));
+}
+template <int N> KINT_FN Dual2<N> pow(const Dual2<N> &a, double p) {
+  const double y = Kokkos::pow(a.v, p), d = p * y / a.v;
+  return lift(a, y, d, (p - 1.0) * d / a.v);
+}
+template <int N> KINT_FN Dual2<N> atan(const Dual2<N> &a) {
+  const double q = 1.0 / (1.0 + a.v * a.v);
+  return lift(a, Kokkos::atan(a.v), q, -2.0 * a.v * q * q);
+}
+template <int N> KINT_FN Dual2<N> erf(const Dual2<N> &a) {
+  constexpr double c = 1.1283791670955126; // 2 / sqrt(pi)
+  const double g = c * Kokkos::exp(-a.v * a.v);
+  return lift(a, Kokkos::erf(a.v), g, -2.0 * a.v * g);
+}
+template <int N> KINT_FN Dual2<N> asinh(const Dual2<N> &a) {
+  const double q = 1.0 / Kokkos::sqrt(1.0 + a.v * a.v);
+  return lift(a, Kokkos::asinh(a.v), q, -a.v * q * q * q);
+}
+// a^(5/3) for a >= 0, with its derivatives at a = 0 (the second infinite
+// there, left 0)
+template <int N> KINT_FN Dual2<N> pow53(const Dual2<N> &a) {
+  const double c = Kokkos::cbrt(a.v);
+  return lift(a, c * c * a.v, 5.0 / 3.0 * c * c, c > 0 ? 10.0 / (9.0 * c) : 0.0);
+}
+
 // Constants of libxc's maple/util.mpl.
 inline constexpr double rs_factor = 0.6203504908994001; // (3/(4 pi))^(1/3)
 inline constexpr double x_factor_c = 0.9305257363491;   // 3/8 (3/pi)^(1/3) 4^(2/3)
@@ -713,16 +851,14 @@ template <bool POL, class T> KINT_FN T eps_hyb_gga_xc_b97(const Vars<T> &V, doub
 // sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b, directions in that order. LDA
 // reads rho only, GGA rho and sigma. MGGA clips tau to tau_threshold and
 // sigma_ss to 8 rho_s tau_s (libxc's Fermi hole curvature condition).
-template <bool POL, Family FAM, int N>
-KINT_FN Vars<Dual<N>> make_vars(const double *rho, const double *sigma, const double *tau,
-                                double thr) {
-  using T = Dual<N>;
+template <bool POL, Family FAM, class T>
+KINT_FN Vars<T> make_vars(const double *rho, const double *sigma, const double *tau, double thr) {
   constexpr bool GGA = FAM != Family::LDA, MGGA = FAM == Family::MGGA;
   const double sthr = Kokkos::pow(thr, 4.0 / 3.0), sthr2 = sthr * sthr;
   Vars<T> V;
   if constexpr (!POL) {
     T r(Kokkos::fmax(thr, rho[0]));
-    r.d[0] = 1.0;
+    seed(r, 0);
     V.n = r;
     V.rho[0] = r;
     V.n13 = cbrt(r);
@@ -734,14 +870,14 @@ KINT_FN Vars<Dual<N>> make_vars(const double *rho, const double *sigma, const do
       double sv = Kokkos::fmax(sthr2, sigma[0]);
       if constexpr (MGGA) {
         T t(Kokkos::fmax(tau_threshold, tau[0]));
-        t.d[2] = 1.0;
+        seed(t, 2);
         sv = Kokkos::fmin(sv, 8.0 * r.v * t.v);
         // tau_s / n_s^(5/3) = 2^(2/3) tau / n^(5/3)
         V.ts[0] = V.ts[1] = t * (cbrt2 * cbrt2) / (V.n13 * V.n13 * V.n);
         V.tau[0] = t;
       }
       T s(sv);
-      s.d[1] = 1.0;
+      seed(s, 1);
       V.sigma[0] = s;
       const T n83 = V.n13 * V.n13 * V.n * V.n;
       V.xt2 = s / n83;
@@ -749,8 +885,8 @@ KINT_FN Vars<Dual<N>> make_vars(const double *rho, const double *sigma, const do
     }
   } else {
     T ra(Kokkos::fmax(thr, rho[0])), rb(Kokkos::fmax(thr, rho[1]));
-    ra.d[0] = 1.0;
-    rb.d[1] = 1.0;
+    seed(ra, 0);
+    seed(rb, 1);
     V.rho[0] = ra;
     V.rho[1] = rb;
     V.n = ra + rb;
@@ -769,8 +905,8 @@ KINT_FN Vars<Dual<N>> make_vars(const double *rho, const double *sigma, const do
       const T a13 = cbrt(ra), b13 = cbrt(rb);
       if constexpr (MGGA) {
         T ta(Kokkos::fmax(tau_threshold, tau[0])), tb(Kokkos::fmax(tau_threshold, tau[1]));
-        ta.d[5] = 1.0;
-        tb.d[6] = 1.0;
+        seed(ta, 5);
+        seed(tb, 6);
         sa = Kokkos::fmin(sa, 8.0 * ra.v * ta.v);
         sb = Kokkos::fmin(sb, 8.0 * rb.v * tb.v);
         V.ts[0] = ta / (a13 * a13 * ra);
@@ -781,9 +917,9 @@ KINT_FN Vars<Dual<N>> make_vars(const double *rho, const double *sigma, const do
       T saa(sa), sbb(sb);
       const double save = 0.5 * (saa.v + sbb.v);
       T sab(Kokkos::fmin(save, Kokkos::fmax(-save, sigma[1])));
-      saa.d[2] = 1.0;
-      sab.d[3] = 1.0;
-      sbb.d[4] = 1.0;
+      seed(saa, 2);
+      seed(sab, 3);
+      seed(sbb, 4);
       V.sigma[0] = saa;
       V.sigma[1] = sab;
       V.sigma[2] = sbb;

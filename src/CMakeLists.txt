@@ -20,6 +20,7 @@ set(KINT_SOURCES
   df/df.cpp df/srij.cpp
   cosx/cosx.cpp
   xc/xc.cpp xc/xc_functional.cpp xc/xc_functional_lda.cpp xc/xc_functional_gga.cpp
+  xc/xc_kernel_lda.cpp xc/xc_kernel_gga.cpp xc/xc_kernel_mgga.cpp
   xc/xc_functional_mgga.cpp
   grid/molecular_grid.cpp grid/cosx_tables.cpp
   linalg/ozaki.cpp)

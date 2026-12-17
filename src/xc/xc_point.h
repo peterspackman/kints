@@ -100,11 +100,11 @@ KINT_FN void accumulate(int id, double f, double omega, const double *rho, const
   Vars<Dual<N>> V;
   if constexpr (FAM == Family::MGGA) {
     if (family(id) == Family::MGGA)
-      V = make_vars<POL, Family::MGGA, N>(rho, sigma, tau, thr);
+      V = make_vars<POL, Family::MGGA, Dual<N>>(rho, sigma, tau, thr);
     else
-      V = make_vars<POL, INPUTS, N>(rho, sigma, tau, thr);
+      V = make_vars<POL, INPUTS, Dual<N>>(rho, sigma, tau, thr);
   } else {
-    V = make_vars<POL, INPUTS, N>(rho, sigma, tau, thr);
+    V = make_vars<POL, INPUTS, Dual<N>>(rho, sigma, tau, thr);
   }
   const Dual<N> e = eps<POL, FAM>(id, V, thr, omega);
   const Dual<N> ne = V.n * e;
@@ -149,6 +149,55 @@ void evaluate(const Terms &t, int n, const double *rho, const double *sigma, con
               double *exc, double *vrho, double *vsigma, double *vtau) {
   Kokkos::parallel_for("kint::xc::functional", Range<>(0, n),
                        EvaluateKernel<POL, FAM>{t, rho, sigma, tau, exc, vrho, vsigma, vtau});
+}
+
+// The kernel of one primitive term at a point: v2 += f d2(n eps).
+template <bool POL, Family FAM>
+KINT_FN void accumulate_kernel(int id, double f, double omega, const double *rho,
+                               const double *sigma, const double *tau, double *v2) {
+  constexpr int N = kernel_inputs(POL, FAM);
+  constexpr Family INPUTS = FAM == Family::LDA ? Family::LDA : Family::GGA;
+  const double thr = dens_threshold(id);
+  const double dens = POL ? rho[0] + rho[1] : rho[0];
+  if (dens < thr)
+    return;
+  Vars<Dual2<N>> V;
+  if constexpr (FAM == Family::MGGA) {
+    if (family(id) == Family::MGGA)
+      V = make_vars<POL, Family::MGGA, Dual2<N>>(rho, sigma, tau, thr);
+    else
+      V = make_vars<POL, INPUTS, Dual2<N>>(rho, sigma, tau, thr);
+  } else {
+    V = make_vars<POL, INPUTS, Dual2<N>>(rho, sigma, tau, thr);
+  }
+  const Dual2<N> ne = V.n * eps<POL, FAM>(id, V, thr, omega);
+  for (int k = 0; k < Dual2<N>::NH; ++k)
+    v2[k] += f * ne.h[k];
+}
+
+template <bool POL, Family FAM> struct KernelKernel {
+  static constexpr int NS = POL ? 2 : 1, NG = POL ? 3 : 1, NH = kernel_size(POL, FAM);
+  static constexpr bool GGA = FAM != Family::LDA, MGGA = FAM == Family::MGGA;
+  Terms t;
+  const double *rho, *sigma, *tau;
+  double *v2;
+  KINT_FN void operator()(const int i) const {
+    const double *r = rho + size_t(NS) * i;
+    const double *s = GGA ? sigma + size_t(NG) * i : nullptr;
+    const double *ta = MGGA ? tau + size_t(NS) * i : nullptr;
+    double h[NH] = {};
+    for (int k = 0; k < t.n; ++k)
+      accumulate_kernel<POL, FAM>(t.id[k], t.f[k], t.omega[k], r, s, ta, h);
+    for (int k = 0; k < NH; ++k)
+      v2[size_t(NH) * i + k] = h[k];
+  }
+};
+
+template <bool POL, Family FAM>
+void evaluate_kernel(const Terms &t, int n, const double *rho, const double *sigma,
+                     const double *tau, double *v2) {
+  Kokkos::parallel_for("kint::xc::kernel", Range<>(0, n),
+                       KernelKernel<POL, FAM>{t, rho, sigma, tau, v2});
 }
 
 } // namespace kint::detail::xc
