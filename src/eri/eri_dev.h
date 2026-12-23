@@ -132,7 +132,9 @@ struct EriKArgs {
   const double *boys;
   const float *boys_f32;
   const double *D;
-  const double *dsh; // max |D| over each shell pair, [b nsh + d]
+  const double *dsh;     // max |D| over each shell pair, [b nsh + d]
+  const double *dsh_max; // max_d dsh[b, d] per shell b
+  double dsh_all;        // global max |D|
   int nsh;
   double *K;
   int nbf;

@@ -194,10 +194,14 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
     }
   };
 
+  static constexpr bool HAS_SCHWARZ = (LA == LC && LB == LD && !F32);
+  static constexpr bool HAS_DF_GRAD = (LD == 0);
+
   KINT_FN void operator()(const Team &team) const {
     const int row = team.league_rank(), ip = row / k.nseg, seg = row % k.nseg;
     int n0 = 0, n = 1; // Schwarz: (ab|ab), the bra against itself
-    if (k.mode == EriDevMode::Gradient) {
+    const bool is_schwarz = HAS_SCHWARZ && k.mode == EriDevMode::Schwarz;
+    if (!is_schwarz) {
       // the kets with Q_ab Q_cd >= c: a prefix
       auto prefix = [&](double c) {
         const double need = c / k.bQ[ip];
@@ -219,25 +223,29 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
     const int q0 = n0 + seg * per, q1 = Kokkos::min(n, q0 + per);
     // d/dX, d/dA + d/dB, energy; then the quartet's d/dA + d/dB
     double acc[10] = {};
-    double *kt = k.kt;
+    double *kt = HAS_DF_GRAD ? k.kt : nullptr;
     if constexpr (THREAD) {
       Real s[SIZE];
       const Ctx c{&team, 0, 1, s, k.tuv};
       // fewer kets than threads (gradients, no per-quartet output): each
-      // ket's bra primitives split over team_size / nq threads
+      // ket's bra primitives split over team_size / nq threads. One single
+      // quartet() call site avoids duplicating its 8-way unrolled body.
       const int nq = q1 - q0, nt = team.team_size(), t = team.team_rank();
-      if (k.mode == EriDevMode::Gradient && !kt && nq > 0 && nq < nt) {
-        const int split = nt / nq;
-        if (t < nq * split)
-          quartet(c, ip, q0 + t % nq, acc, -1, t / nq, split);
-      } else {
-        for (int q = q0 + t; q < q1; q += nt) {
-          quartet(c, ip, k.mode == EriDevMode::Schwarz ? ip : q, acc);
-          if (kt)
-            for (int d = 0; d < 3; ++d) {
-              kt[(size_t(ip) * k.nket + q) * 3 + d] = acc[7 + d];
-              acc[7 + d] = 0.0;
-            }
+      const bool do_split = !is_schwarz && !kt && nq > 0 && nq < nt;
+      const int split = do_split ? nt / nq : 1;
+      const int qa_r = do_split ? t / nq : 0;
+      if (!do_split || t < nq * split) {
+        const int start = do_split ? q0 + t % nq : q0 + t;
+        const int end = do_split ? start + 1 : q1;
+        for (int q = start; q < end; q += nt) {
+          quartet(c, ip, is_schwarz ? ip : q, acc, -1, qa_r, split);
+          if constexpr (HAS_DF_GRAD) {
+            if (kt)
+              for (int d = 0; d < 3; ++d) {
+                kt[(size_t(ip) * k.nket + q) * 3 + d] = acc[7 + d];
+                acc[7 + d] = 0.0;
+              }
+          }
         }
       }
     } else {
@@ -251,7 +259,7 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
       // the slots
       int qe = q0, slot = 0;
       for (int q = q0; q < q1; ++q) {
-        if (k.mode == EriDevMode::Gradient && q == qe) {
+        if (!is_schwarz && q == qe) {
           qe = coulomb_kets(c, ip, q, q1);
           slot = 0;
           if (qe == q) {
@@ -259,25 +267,29 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
             slot = -1;
           }
         }
-        quartet(c, ip, k.mode == EriDevMode::Schwarz ? ip : q, acc, slot);
+        quartet(c, ip, is_schwarz ? ip : q, acc, slot);
         if (slot >= 0)
           slot += (k.bpo[ip + 1] - k.bpo[ip]) * (k.kpo[q + 1] - k.kpo[q]);
-        if (kt)
-          for (int d = 0; d < 3; ++d) {
-            double v = acc[7 + d];
-            team.team_reduce(Kokkos::Sum<double>(v));
-            if (team.team_rank() == 0)
-              kt[(size_t(ip) * k.nket + q) * 3 + d] = v;
-            acc[7 + d] = 0.0;
-          }
+        if constexpr (HAS_DF_GRAD) {
+          if (kt)
+            for (int d = 0; d < 3; ++d) {
+              double v = acc[7 + d];
+              team.team_reduce(Kokkos::Sum<double>(v));
+              if (team.team_rank() == 0)
+                kt[(size_t(ip) * k.nket + q) * 3 + d] = v;
+              acc[7 + d] = 0.0;
+            }
+        }
       }
     }
-    if (k.mode == EriDevMode::Schwarz) {
-      double m = acc[0];
-      team.team_reduce(Kokkos::Max<double>(m));
-      if (team.team_rank() == 0)
-        k.rows(row, 0) = m;
-      return;
+    if constexpr (HAS_SCHWARZ) {
+      if (is_schwarz) {
+        double m = acc[0];
+        team.team_reduce(Kokkos::Max<double>(m));
+        if (team.team_rank() == 0)
+          k.rows(row, 0) = m;
+        return;
+      }
     }
     for (int d = 0; d < 7; ++d) {
       double v = acc[d];
@@ -293,17 +305,19 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
   template <int N = -1>
   KINT_FN void gamma(const Ctx &c, int sa, int sb, int sc, int sd, int nfb, int nfd, int nfab,
                      int nfcd, Real *G) const {
-    if (k.gamma_src != EriGamma::JK) {
-      const int fa = k.first_bf[sa], fb = k.first_bf[sb], fc = k.kfirst_bf[sc];
-      const size_t ng = size_t(k.ng), nn = ng * ng;
-      const bool three = k.gamma_src == EriGamma::ThreeC, both = sa != sb;
-      floop<N>(c, nfab * nfcd, [&](int x) {
-        const int ab = x / nfcd, cd = x % nfcd;
-        const size_t a = fa + ab / nfb, b = fb + ab % nfb, P = fc + cd;
-        G[x] = Real(three ? k.G[a + ng * b + nn * P] + (both ? k.G[b + ng * a + nn * P] : 0.0)
-                          : k.G[a + ng * P] + k.G[P + ng * a]);
-      });
-      return;
+    if constexpr (HAS_DF_GRAD) {
+      if (k.gamma_src != EriGamma::JK) {
+        const int fa = k.first_bf[sa], fb = k.first_bf[sb], fc = k.kfirst_bf[sc];
+        const size_t ng = size_t(k.ng), nn = ng * ng;
+        const bool three = k.gamma_src == EriGamma::ThreeC, both = sa != sb;
+        floop<N>(c, nfab * nfcd, [&](int x) {
+          const int ab = x / nfcd, cd = x % nfcd;
+          const size_t a = fa + ab / nfb, b = fb + ab % nfb, P = fc + cd;
+          G[x] = Real(three ? k.G[a + ng * b + nn * P] + (both ? k.G[b + ng * a + nn * P] : 0.0)
+                            : k.G[a + ng * P] + k.G[P + ng * a]);
+        });
+        return;
+      }
     }
     const int fa = k.first_bf[sa], fb = k.first_bf[sb], fc = k.first_bf[sc], fd = k.first_bf[sd];
     const double deg = (sa == sb ? 1.0 : 2.0) * (sc == sd ? 1.0 : 2.0);
@@ -381,7 +395,10 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
   }
 
   KINT_FN static Real prefactor(const Real *pa, const Real *pc) {
-    return Real(2.0 * pi * pi * Kokkos::sqrt(pi)) * pa[4] * pc[4] / Kokkos::sqrt(pa[0] + pc[0]);
+    if constexpr (F32)
+      return Real(two_pi_5_2) * pa[4] * pc[4] * fast_rsqrt(pa[0] + pc[0]);
+    else
+      return Real(two_pi_5_2) * pa[4] * pc[4] / Kokkos::sqrt(pa[0] + pc[0]);
   }
   // R of the primitive quartet (a, b), at Q - P: as R_tuv(-PQ) =
   // (-1)^(t+u+v) R_tuv(PQ), the ket's sign (-1)^|tau| in
@@ -500,26 +517,33 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
   static constexpr bool VB = LA >= 2 || LB >= 2, VK = LC >= 2 || LD >= 2, VD = LD == 0 && LC >= 1;
   KINT_FN void quartet(const Ctx &c, int ip, int iq, double *acc, int slot = -1, int pa0 = 0,
                        int pstep = 1) const {
-    if (k.mode == EriDevMode::Schwarz) {
-      schwarz(c, ip, acc);
-      return;
+    if constexpr (HAS_SCHWARZ) {
+      if (k.mode == EriDevMode::Schwarz) {
+        schwarz(c, ip, acc);
+        return;
+      }
     }
-    // fixed variants: bra and ket of one kind (one basis, or the aux kind
-    // tied to it) when both have a size that depends on it; anything else
-    // takes the general path
-    const bool pb = VB && k.pure, pk = VK && k.kpure, kd = VD && k.ket_deg0 == LC;
-    bool done = false;
-    if (k.ket_deg0 == 0 || kd)
-      static_for<8>([&](auto I) {
-        constexpr bool B = I() & 1, K = I() & 2, D = I() & 4;
-        if constexpr ((VB || !B) && (VK || !K) && (VD || !D) && (!(VB && VK) || B == K))
-          if (pb == B && pk == K && kd == D) {
-            quartet_<true, B, K, D>(c, ip, iq, acc, slot, pa0, pstep);
-            done = true;
-          }
-      });
-    if (!done)
+    // fixed variants: only for THREAD kernels (where U = FIX && THREAD
+    // enables full loop unrolling and register-resident scratch); for TEAM
+    // kernels every loop is dynamic c.loop anyway, so specialising 4-8 copies
+    // only multiplies compile time and binary size.
+    if constexpr (THREAD) {
+      const bool pb = VB && k.pure, pk = VK && k.kpure, kd = VD && k.ket_deg0 == LC;
+      bool done = false;
+      if (k.ket_deg0 == 0 || kd)
+        static_for<8>([&](auto I) {
+          constexpr bool B = I() & 1, K = I() & 2, D = I() & 4;
+          if constexpr ((VB || !B) && (VK || !K) && (VD || !D) && (!(VB && VK) || B == K))
+            if (pb == B && pk == K && kd == D) {
+              quartet_<true, B, K, D>(c, ip, iq, acc, slot, pa0, pstep);
+              done = true;
+            }
+        });
+      if (!done)
+        quartet_<false, false, false, false>(c, ip, iq, acc, slot, pa0, pstep);
+    } else {
       quartet_<false, false, false, false>(c, ip, iq, acc, slot, pa0, pstep);
+    }
   }
   template <bool FIX, bool PB, bool PK, bool KD>
   KINT_FN void quartet_(const Ctx &c, int ip, int iq, double *acc, int slot, int pa0,
@@ -540,8 +564,8 @@ template <int LA, int LB, int LC, int LD, typename Real = double> struct EriGrad
     c.sync(); // the previous quartet is done with the scratch
     gamma<U ? FAB * FCD : -1>(c, sa, sb, sc, sd, nfb, nfd, nfab, nfcd, G);
     Real qacc[10] = {}; // this quartet's sums, as acc
-    const int deg0 = FIX ? D0 : k.ket_deg0;
-    const int hc0 = FIX ? H0 : nherm(k.ket_deg0 - 1);
+    const int deg0 = HAS_DF_GRAD ? (FIX ? D0 : k.ket_deg0) : 0;
+    const int hc0 = HAS_DF_GRAD ? (FIX ? H0 : nherm(k.ket_deg0 - 1)) : 0;
     // unrolled loop counts, or -1
     constexpr int NGH = U ? (NHB + 3 * NHK) * (NHC - H0) : -1, NKB = U ? (NHB + 3 * NHK) * FCD : -1;
     if constexpr (GH) {

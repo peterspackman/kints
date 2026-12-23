@@ -69,6 +69,8 @@ struct EriLaunch {
   double *out;
   const double *D;
   const double *const *Ds;
+  const double *dsh; // per-shell-pair max |D| across densities, [nshell][nshell]
+  double thr_raw;    // raw density-weighted cutoff (0 disables shell-pair screen)
   int nd;
   double *J, *K;
   double *Q;

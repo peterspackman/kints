@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <kint/core/spherical.h>
 #include <stdexcept>
 
 // The four-centre integrals on host backends: the SIMD kernels of
@@ -148,17 +149,46 @@ void ERIPlan::jk(const std::vector<Matrix> &Dv, const std::vector<Matrix> &Jv,
     throw std::invalid_argument("kint::ERIPlan::jk: one J and K per density");
   std::vector<const double *> Dp;
   double dmax = 0.0;
+  const int nsh = im.ao.nshells();
+  const auto &first = im.ao.first_bf();
+  const auto &shells = im.ao.shells();
+  const bool pure = im.ao.pure();
+  std::vector<int> sh_nf(nsh);
+  for (int s = 0; s < nsh; ++s)
+    sh_nf[s] = nbf_shell(shells[s].l, pure);
+  std::vector<double> dsh(size_t(nsh) * nsh, 0.0);
   for (const auto &D : Dv) {
     if (D.extent(0) != size_t(n) || D.extent(1) != size_t(n))
       throw std::invalid_argument("kint::ERIPlan::jk: D shape");
     Dp.push_back(D.data());
-    for (int j = 0; j < n; ++j)
-      for (int i = 0; i < n; ++i)
-        dmax = std::max(dmax, std::abs(D(i, j)));
+    const double *dp = D.data();
+    for (int sb = 0; sb < nsh; ++sb) {
+      const int fb = first[sb], nfb = sh_nf[sb];
+      for (int sa = 0; sa < nsh; ++sa) {
+        const int fa = first[sa], nfa = sh_nf[sa];
+        double m = dsh[size_t(sa) * nsh + sb];
+        for (int j = 0; j < nfb; ++j)
+          for (int i = 0; i < nfa; ++i)
+            m = std::max(m, std::abs(dp[(fa + i) + size_t(n) * (fb + j)]));
+        dsh[size_t(sa) * nsh + sb] = m;
+        dmax = std::max(dmax, m);
+      }
+    }
   }
   const int nt = Kokkos::DefaultHostExecutionSpace::impl_max_hardware_threads();
   const size_t slab = size_t(nd) * n * n;
-  std::vector<double> Jt(Jv.empty() ? 0 : nt * slab), Kt(Kv.empty() ? 0 : nt * slab);
+  Kokkos::View<double *, Kokkos::HostSpace> Jt, Kt;
+  auto alloc_zero = [&](Kokkos::View<double *, Kokkos::HostSpace> &v) {
+    v = Kokkos::View<double *, Kokkos::HostSpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::jk_buf"), nt * slab);
+    Kokkos::parallel_for("kint::eri::zero",
+                         Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, nt),
+                         [&](const int t) { std::fill_n(v.data() + t * slab, slab, 0.0); });
+  };
+  if (!Jv.empty())
+    alloc_zero(Jt);
+  if (!Kv.empty())
+    alloc_zero(Kt);
   const bool profile = detail::profiling();
   std::vector<Job> jobs;
   if (dmax > 0.0)
@@ -167,9 +197,12 @@ void ERIPlan::jk(const std::vector<Matrix> &Dv, const std::vector<Matrix> &Jv,
       a.mode = detail::EriMode::JK;
       a.threshold = threshold / dmax;
       a.Ds = Dp.data();
+      a.dsh = dsh.data();
+      a.thr_raw = threshold;
+      a.nshell = nsh;
       a.nd = nd;
-      a.J = Jt.empty() ? nullptr : Jt.data();
-      a.K = Kt.empty() ? nullptr : Kt.data();
+      a.J = Jt.extent(0) ? Jt.data() : nullptr;
+      a.K = Kt.extent(0) ? Kt.data() : nullptr;
       jobs.push_back({kernel(false, bra.la, bra.lb, ket.la, ket.lb), a});
       if (profile) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -205,19 +238,21 @@ void ERIPlan::jk(const std::vector<Matrix> &Dv, const std::vector<Matrix> &Jv,
   if (!profile)
     run_jobs(jobs);
   // reduce the thread copies and symmetrise
-  auto reduce = [&](std::vector<double> &T, const std::vector<Matrix> &M, double scale) {
-    if (T.empty())
+  auto reduce = [&](Kokkos::View<double *, Kokkos::HostSpace> &T, const std::vector<Matrix> &M,
+                    double scale) {
+    if (T.extent(0) == 0)
       return;
+    double *Tp = T.data();
     Kokkos::parallel_for("kint::eri::reduce",
                          Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, nd * n),
                          [&](const int sj) {
                            const size_t col = size_t(sj) * n;
                            for (int t = 1; t < nt; ++t)
                              for (int i = 0; i < n; ++i)
-                               T[col + i] += T[t * slab + col + i];
+                               Tp[col + i] += Tp[t * slab + col + i];
                          });
     for (int s = 0; s < nd; ++s) {
-      const double *Ts = T.data() + size_t(s) * n * n;
+      const double *Ts = Tp + size_t(s) * n * n;
       for (int j = 0; j < n; ++j)
         for (int i = 0; i < n; ++i)
           M[s](i, j) = scale * (Ts[i + size_t(n) * j] + Ts[j + size_t(n) * i]);

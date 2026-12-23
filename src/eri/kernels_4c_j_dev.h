@@ -83,17 +83,47 @@ template <int LAB, int LCD, typename Real> struct EriJDevKernel {
           for (int d = 0; d < 3; ++d)
             pq[d] += pc[14 + d] - al[d];
         Real R[NHR];
-        hermite_coulomb<L, Real>(boys, p * qe / (p + qe), pq[0], pq[1], pq[2], R, k.omega2);
-        const Real pref = Real(2.0 * pi * pi * Kokkos::sqrt(pi)) * pa4 * qc4 / Kokkos::sqrt(p + qe);
+        Real inv_pq, rs;
+        if constexpr (F32) {
+          rs = fast_rsqrt(p + qe);
+          inv_pq = rs * rs;
+        } else {
+          inv_pq = Real(1) / (p + qe);
+          rs = Kokkos::sqrt(inv_pq);
+        }
+        hermite_coulomb<L, Real>(boys, p * qe * inv_pq, pq[0], pq[1], pq[2], R, k.omega2);
+        const Real pref = Real(two_pi_5_2) * pa4 * qc4 * rs;
         const Real *rh = rho() + size_t(qc) * NHC;
-        for (int h = 0; h < NHB; ++h) {
-          const int x = k.tuv[h], t = x & 63, u = (x >> 6) & 63, v = x >> 12;
-          Real s = Real(0);
-          for (int hc = 0; hc < NHC; ++hc) {
-            const int y = k.tuv[hc];
-            s += rh[hc] * R[hermite_index(t + (y & 63), u + ((y >> 6) & 63), v + (y >> 12))];
+        if constexpr (NHB * NHC <= 256) {
+          int h = 0;
+#pragma unroll
+          for (int db = 0; db <= LAB; ++db)
+#pragma unroll
+            for (int t = db; t >= 0; --t)
+#pragma unroll
+              for (int u = db - t; u >= 0; --u, ++h) {
+                const int v = db - t - u;
+                Real s = Real(0);
+                int hc = 0;
+#pragma unroll
+                for (int dc = 0; dc <= LCD; ++dc)
+#pragma unroll
+                  for (int t2 = dc; t2 >= 0; --t2)
+#pragma unroll
+                    for (int u2 = dc - t2; u2 >= 0; --u2, ++hc)
+                      s += rh[hc] * R[hermite_index(t + t2, u + u2, v + (dc - t2 - u2))];
+                Wq[h] += ((db & 1) ? -pref : pref) * s;
+              }
+        } else {
+          for (int h = 0; h < NHB; ++h) {
+            const int x = k.tuv[h], t = x & 63, u = (x >> 6) & 63, v = x >> 12;
+            Real s = Real(0);
+            for (int hc = 0; hc < NHC; ++hc) {
+              const int y = k.tuv[hc];
+              s += rh[hc] * R[hermite_index(t + (y & 63), u + ((y >> 6) & 63), v + (y >> 12))];
+            }
+            Wq[h] += ((t + u + v) & 1 ? -pref : pref) * s;
           }
-          Wq[h] += ((t + u + v) & 1 ? -pref : pref) * s;
         }
       }
       for (int h = 0; h < NHB; ++h)

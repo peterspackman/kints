@@ -22,9 +22,17 @@ struct ERIPlan::Impl {
   double fp32{0.0};    // device gradients: fp32 below this quartet bound
   double fp32_jk{0.0}; // device J and K: the same for their integrals
   std::vector<double> centers;
-  std::vector<detail::EriClass> classes; // by class_index
-  std::vector<detail::EriDevClass> dev;  // by class_index, device builds
-  Kokkos::View<int *, MemSpace> tuv;     // device builds: Hermite (t, u, v) by index
+  std::vector<detail::EriClass> classes;        // by class_index
+  mutable std::vector<detail::EriDevClass> dev; // by class_index, device builds
+  mutable bool dev_etab_ready{false}, dev_etab_f32{false};
+  struct KSide {
+    Kokkos::View<int *, MemSpace> sh, off, ent;
+    int nsh{0}, maxprim{0};
+  };
+  mutable std::vector<KSide> k_side;
+  mutable Kokkos::View<double *, MemSpace> k_dsh, k_dsh_max, k_streams_buf;
+  mutable std::vector<Kokkos::View<int *, MemSpace>> j_owner;
+  Kokkos::View<int *, MemSpace> tuv; // device builds: Hermite (t, u, v) by index
   double qmax{0.0};
   size_t npairs{0};
   double omega2{0.0}; // erf(omega r) / r for omega2 = omega^2 > 0, else 1/r

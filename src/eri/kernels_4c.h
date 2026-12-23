@@ -9,10 +9,12 @@
 #include "eri/eri_data.h"
 #include <Kokkos_Core.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <kint/core/simd_special.h>
 #include <memory>
+#include <vector>
 
 namespace kint::detail {
 
@@ -55,13 +57,26 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
   void run(const int i, vd *buf) const {
     const auto &bra = a.bra;
     const auto &ket = a.ket;
+    // Precompute the bra Hermite expansion once per bra pair (reused across
+    // every ket chunk).
+    const double *bp0 = bra.prim + size_t(bra.prim_off[i]) * eri_fields;
+    const int nbp = bra.prim_off[i + 1] - bra.prim_off[i];
+    thread_local std::vector<std::array<HermiteE1D<LAB, 0, double>, 3>> Eab_vec;
+    if (int(Eab_vec.size()) < nbp)
+      Eab_vec.resize(nbp);
+    for (int ip = 0; ip < nbp; ++ip) {
+      const double *bp = bp0 + size_t(ip) * eri_fields;
+      for (int d = 0; d < 3; ++d)
+        Eab_vec[ip][d].compute(bp[11], bp[5 + d], 0.0);
+    }
+    const auto *Eab_all = Eab_vec.data();
     if (a.mode == EriMode::Schwarz) {
       // (ab|ab): the chunk holding position i, read off lane i - chunk start
       const int s = bra.sub_of[i];
       const auto &sub = ket.subs[s];
       const int k = i - sub.off, c = k / W;
-      const vd *blk =
-          block(i, ket.chunk + sub.chunk_off + size_t(c) * sub.np * eri_fields * W, sub.np, buf);
+      const vd *blk = block(i, ket.chunk + sub.chunk_off + size_t(c) * sub.np * eri_fields * W,
+                            sub.np, Eab_all, buf);
       const int nfa = nbf_shell(LA, a.pure), nfb = nbf_shell(LB, a.pure);
       double q = 0.0;
       for (int x = 0; x < nfa; ++x)
@@ -75,6 +90,9 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
     const double qab = bra.Q[i];
     const double cut = a.threshold / qab;
     const int bsub = bra.sub_of[i];
+    const bool dscreen = a.mode == EriMode::JK && a.dsh && a.thr_raw > 0.0;
+    const int sa_i = dscreen ? bra.sa[i] : 0, sb_i = dscreen ? bra.sb[i] : 0;
+    const double dab_sh = dscreen ? a.dsh[size_t(sa_i) * a.nshell + sb_i] : 0.0;
     for (int y = 0; y < ket.nsub; ++y) {
       if (a.same_class && y > bsub)
         break;
@@ -94,10 +112,36 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
       }
       n = lo;
       for (int c0 = 0; c0 < n; c0 += W) {
+        const int nl = std::min(W, n - c0);
+        if (dscreen) {
+          // Exact shell-quartet density screening: skip the whole W-lane
+          // chunk when every active lane's density-weighted Schwarz bound
+          // falls below thr_raw.
+          const int nsh = a.nshell;
+          const double *dsh = a.dsh;
+          bool any = false;
+          for (int l = 0; l < nl; ++l) {
+            const int pos = sub.off + c0 + l;
+            const int sc = ket.sa[pos], sd = ket.sb[pos];
+            double dm = 0.0;
+            if (a.J)
+              dm = std::max(dab_sh, dsh[size_t(sc) * nsh + sd]);
+            if (a.K)
+              dm = std::max({dm, dsh[size_t(sa_i) * nsh + sc], dsh[size_t(sa_i) * nsh + sd],
+                             dsh[size_t(sb_i) * nsh + sc], dsh[size_t(sb_i) * nsh + sd]});
+            if (qab * ket.Q[pos] * dm >= a.thr_raw) {
+              any = true;
+              break;
+            }
+          }
+          if (!any)
+            continue;
+        }
         const vd *blk = block(
-            i, ket.chunk + sub.chunk_off + size_t(c0 / W) * sub.np * eri_fields * W, sub.np, buf);
+            i, ket.chunk + sub.chunk_off + size_t(c0 / W) * sub.np * eri_fields * W, sub.np,
+            Eab_all, buf);
         {
-          emit(i, sub.off + c0, std::min(W, n - c0), blk);
+          emit(i, sub.off + c0, nl, blk);
         }
       }
     }
@@ -106,7 +150,8 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
   // The shell-function block of bra position i with W ket pairs (chunk
   // data kc, np primitive pairs each), as [fa][fb][fc][fd] with the ket
   // functions fastest; returns where it is in buf.
-  vd *block(const int i, const double *kc, const int np, vd *buf) const {
+  vd *block(const int i, const double *kc, const int np,
+            const std::array<HermiteE1D<LAB, 0, double>, 3> *Eab_all, vd *buf) const {
     vd *Wk = buf, *acc = Wk + NW, *h1 = acc + NACC, *tmp = h1 + NH1, *h2 = tmp + NH1,
        *blk = h2 + NH2, *t0 = blk + NH2, *t1 = t0 + NT, *rbuf = t1 + NT, *Rd = rbuf + nherm(L);
     const double *bp0 = a.bra.prim + size_t(a.bra.prim_off[i]) * eri_fields;
@@ -114,17 +159,15 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
     for (int ip = 0; ip < nbp; ++ip) {
       const double *bp = bp0 + size_t(ip) * eri_fields;
       const double p = bp[0], Kp = bp[4];
-      HermiteE1D<LAB, 0, double> Eab[3];
-      for (int d = 0; d < 3; ++d)
-        Eab[d].compute(bp[11], bp[5 + d], 0.0);
+      const auto &Eab = Eab_all[ip];
       for (int kp = 0; kp < np; ++kp) {
         const bool wfirst = kp == 0;
         const double *f = kc + size_t(kp) * eri_fields * W;
         const vd q = load_lanes(f);
-        const vd r = 1.0 / (p + q);
+        const vd sr = simd::rsqrt(p + q);
+        const vd r = sr * sr;
         const vd alpha = p * q * r;
-        const vd pref =
-            (2.0 * pi * pi * std::sqrt(pi) * Kp) * load_lanes(f + 4 * W) * simd::sqrt(r);
+        const vd pref = (two_pi_5_2 * Kp) * load_lanes(f + 4 * W) * sr;
         // past L = 7 R lives in the scratch: as a local aggregate its
         // scalar replacement costs the compiler minutes
         vd Rloc[L <= 7 ? nherm(L) : 1];
@@ -154,7 +197,8 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
             const auto c = cart_powers(lf, kf);
             const int k = nherm(lf - 1) - nherm(LC - 1) + kf;
             reg_blocks_ct<NHAB, RB>([&](auto h0c, auto bs) {
-              constexpr int HB = decltype(bs)::value, h0 = decltype(h0c)::value;
+              constexpr int HB = decltype(bs)::value;
+              const int h0 = int(h0c);
               vd rr[HB];
 #pragma GCC unroll 20
               for (int j = 0; j < HB; ++j)
@@ -290,70 +334,131 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
       double *J = a.J ? a.J + off : nullptr;
       double *K = a.K ? a.K + off : nullptr;
       const double *D = a.Ds[s];
-      vd Dcd[NCC][NCD], Dbd[NCB][NCD], Dbc[NCB][NCC], Dad[NCA][NCD], Dac[NCA][NCC];
-      for (int z = 0; z < nfc; ++z)
-        for (int w = 0; w < nfd; ++w)
-          for (int l = 0; l < W; ++l)
-            Dcd[z][w].set(l, D[(fc[l] + z) + size_t(n) * (fd[l] + w)]);
-      for (int y = 0; y < nfb; ++y) {
-        for (int w = 0; w < nfd; ++w)
-          for (int l = 0; l < W; ++l)
-            Dbd[y][w].set(l, D[(fb + y) + size_t(n) * (fd[l] + w)]);
+      if (J && K) {
+        vd Dcd[NCC][NCD], Dbd[NCB][NCD], Dbc[NCB][NCC], Dad[NCA][NCD], Dac[NCA][NCC];
         for (int z = 0; z < nfc; ++z)
-          for (int l = 0; l < W; ++l)
-            Dbc[y][z].set(l, D[(fb + y) + size_t(n) * (fc[l] + z)]);
-      }
-      for (int x = 0; x < nfa; ++x) {
-        for (int w = 0; w < nfd; ++w)
-          for (int l = 0; l < W; ++l)
-            Dad[x][w].set(l, D[(fa + x) + size_t(n) * (fd[l] + w)]);
-        for (int z = 0; z < nfc; ++z)
-          for (int l = 0; l < W; ++l)
-            Dac[x][z].set(l, D[(fa + x) + size_t(n) * (fc[l] + z)]);
-      }
-      vd jab[NCA][NCB], jcd[NCC][NCD], Kac[NCA][NCC], Kbd[NCB][NCD], Kad[NCA][NCD], Kbc[NCB][NCC];
-      auto zero = [](auto &arr, int r, int c) {
-        for (int x = 0; x < r; ++x)
-          for (int y = 0; y < c; ++y)
-            arr[x][y] = vd(0.0);
-      };
-      zero(jab, nfa, nfb), zero(jcd, nfc, nfd), zero(Kac, nfa, nfc), zero(Kbd, nfb, nfd);
-      zero(Kad, nfa, nfd), zero(Kbc, nfb, nfc);
-      for (int x = 0; x < nfa; ++x)
+          for (int w = 0; w < nfd; ++w)
+            for (int l = 0; l < W; ++l)
+              Dcd[z][w].set(l, D[(fc[l] + z) + size_t(n) * (fd[l] + w)]);
         for (int y = 0; y < nfb; ++y) {
-          const vd *row = blk + size_t(x * nfb + y) * nket;
-          const double dxy = D[(fa + x) + size_t(n) * (fb + y)];
-          vd jxy(0.0);
-          for (int z = 0; z < nfc; ++z) {
-            vd kac(0.0), kbc(0.0);
-            for (int w = 0; w < nfd; ++w) {
-              const vd v = deg * row[z * nfd + w];
-              jxy += Dcd[z][w] * v;
-              jcd[z][w] += dxy * v;
-              kac += Dbd[y][w] * v;
-              Kbd[y][w] += Dac[x][z] * v;
-              Kad[x][w] += Dbc[y][z] * v;
-              kbc += Dad[x][w] * v;
-            }
-            Kac[x][z] += kac;
-            Kbc[y][z] += kbc;
-          }
-          jab[x][y] += jxy;
+          for (int w = 0; w < nfd; ++w)
+            for (int l = 0; l < W; ++l)
+              Dbd[y][w].set(l, D[(fb + y) + size_t(n) * (fd[l] + w)]);
+          for (int z = 0; z < nfc; ++z)
+            for (int l = 0; l < W; ++l)
+              Dbc[y][z].set(l, D[(fb + y) + size_t(n) * (fc[l] + z)]);
         }
-      if (J) {
+        for (int x = 0; x < nfa; ++x) {
+          for (int w = 0; w < nfd; ++w)
+            for (int l = 0; l < W; ++l)
+              Dad[x][w].set(l, D[(fa + x) + size_t(n) * (fd[l] + w)]);
+          for (int z = 0; z < nfc; ++z)
+            for (int l = 0; l < W; ++l)
+              Dac[x][z].set(l, D[(fa + x) + size_t(n) * (fc[l] + z)]);
+        }
+        vd jcd[NCC][NCD]{}, Kac[NCA][NCC]{}, Kbd[NCB][NCD]{}, Kad[NCA][NCD]{}, Kbc[NCB][NCC]{};
         for (int x = 0; x < nfa; ++x)
           for (int y = 0; y < nfb; ++y) {
-            double s = 0.0;
+            const vd *row = blk + size_t(x * nfb + y) * nket;
+            const double dxy = D[(fa + x) + size_t(n) * (fb + y)];
+            vd jxy(0.0);
+            for (int z = 0; z < nfc; ++z) {
+              vd kac(0.0), kbc(0.0);
+              for (int w = 0; w < nfd; ++w) {
+                const vd v = deg * row[z * nfd + w];
+                jxy += Dcd[z][w] * v;
+                jcd[z][w] += dxy * v;
+                kac += Dbd[y][w] * v;
+                Kbd[y][w] += Dac[x][z] * v;
+                Kad[x][w] += Dbc[y][z] * v;
+                kbc += Dad[x][w] * v;
+              }
+              Kac[x][z] += kac;
+              Kbc[y][z] += kbc;
+            }
+            double sm = 0.0;
             for (int l = 0; l < W; ++l)
-              s += jab[x][y][l];
-            J[(fa + x) + size_t(n) * (fb + y)] += s;
+              sm += jxy[l];
+            J[(fa + x) + size_t(n) * (fb + y)] += sm;
+          }
+        for (int l = 0; l < nl; ++l) {
+          for (int w = 0; w < nfd; ++w)
+            for (int z = 0; z < nfc; ++z)
+              J[(fc[l] + z) + size_t(n) * (fd[l] + w)] += jcd[z][w][l];
+          for (int z = 0; z < nfc; ++z) {
+            for (int x = 0; x < nfa; ++x)
+              K[(fa + x) + size_t(n) * (fc[l] + z)] += Kac[x][z][l];
+            for (int y = 0; y < nfb; ++y)
+              K[(fb + y) + size_t(n) * (fc[l] + z)] += Kbc[y][z][l];
+          }
+          for (int w = 0; w < nfd; ++w) {
+            for (int y = 0; y < nfb; ++y)
+              K[(fb + y) + size_t(n) * (fd[l] + w)] += Kbd[y][w][l];
+            for (int x = 0; x < nfa; ++x)
+              K[(fa + x) + size_t(n) * (fd[l] + w)] += Kad[x][w][l];
+          }
+        }
+      } else if (J) {
+        vd Dcd[NCC][NCD], jcd[NCC][NCD]{};
+        for (int z = 0; z < nfc; ++z)
+          for (int w = 0; w < nfd; ++w)
+            for (int l = 0; l < W; ++l)
+              Dcd[z][w].set(l, D[(fc[l] + z) + size_t(n) * (fd[l] + w)]);
+        for (int x = 0; x < nfa; ++x)
+          for (int y = 0; y < nfb; ++y) {
+            const vd *row = blk + size_t(x * nfb + y) * nket;
+            const double dxy = D[(fa + x) + size_t(n) * (fb + y)];
+            vd jxy(0.0);
+            for (int z = 0; z < nfc; ++z)
+              for (int w = 0; w < nfd; ++w) {
+                const vd v = deg * row[z * nfd + w];
+                jxy += Dcd[z][w] * v;
+                jcd[z][w] += dxy * v;
+              }
+            double sm = 0.0;
+            for (int l = 0; l < W; ++l)
+              sm += jxy[l];
+            J[(fa + x) + size_t(n) * (fb + y)] += sm;
           }
         for (int l = 0; l < nl; ++l)
           for (int w = 0; w < nfd; ++w)
             for (int z = 0; z < nfc; ++z)
               J[(fc[l] + z) + size_t(n) * (fd[l] + w)] += jcd[z][w][l];
-      }
-      if (K)
+      } else if (K) {
+        vd Dbd[NCB][NCD], Dbc[NCB][NCC], Dad[NCA][NCD], Dac[NCA][NCC];
+        for (int y = 0; y < nfb; ++y) {
+          for (int w = 0; w < nfd; ++w)
+            for (int l = 0; l < W; ++l)
+              Dbd[y][w].set(l, D[(fb + y) + size_t(n) * (fd[l] + w)]);
+          for (int z = 0; z < nfc; ++z)
+            for (int l = 0; l < W; ++l)
+              Dbc[y][z].set(l, D[(fb + y) + size_t(n) * (fc[l] + z)]);
+        }
+        for (int x = 0; x < nfa; ++x) {
+          for (int w = 0; w < nfd; ++w)
+            for (int l = 0; l < W; ++l)
+              Dad[x][w].set(l, D[(fa + x) + size_t(n) * (fd[l] + w)]);
+          for (int z = 0; z < nfc; ++z)
+            for (int l = 0; l < W; ++l)
+              Dac[x][z].set(l, D[(fa + x) + size_t(n) * (fc[l] + z)]);
+        }
+        vd Kac[NCA][NCC]{}, Kbd[NCB][NCD]{}, Kad[NCA][NCD]{}, Kbc[NCB][NCC]{};
+        for (int x = 0; x < nfa; ++x)
+          for (int y = 0; y < nfb; ++y) {
+            const vd *row = blk + size_t(x * nfb + y) * nket;
+            for (int z = 0; z < nfc; ++z) {
+              vd kac(0.0), kbc(0.0);
+              for (int w = 0; w < nfd; ++w) {
+                const vd v = deg * row[z * nfd + w];
+                kac += Dbd[y][w] * v;
+                Kbd[y][w] += Dac[x][z] * v;
+                Kad[x][w] += Dbc[y][z] * v;
+                kbc += Dad[x][w] * v;
+              }
+              Kac[x][z] += kac;
+              Kbc[y][z] += kbc;
+            }
+          }
         for (int l = 0; l < nl; ++l) {
           for (int z = 0; z < nfc; ++z) {
             for (int x = 0; x < nfa; ++x)
@@ -368,6 +473,7 @@ template <int LA, int LB, int LC, int LD> struct Eri4cKernel {
               K[(fa + x) + size_t(n) * (fd[l] + w)] += Kad[x][w][l];
           }
         }
+      }
     }
   }
 

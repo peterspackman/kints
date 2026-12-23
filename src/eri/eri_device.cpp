@@ -90,15 +90,17 @@ void eri_make_tables(EriDevClass &c, bool pure, bool pure_b, bool f32) {
   if (!c.npairs)
     return;
   const size_t ne = size_t(c.nprim) * eri_etab_size(c.la, c.lb);
-  c.etab = Kokkos::View<double *, MemSpace>(
-      Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("kint::eri::etab")), ne);
-  dispatch_class<max_l_aux + 1>(c.la, c.lb, [&](auto LA, auto LB) {
-    if constexpr (!dev_built(LA(), LB()))
-      throw std::runtime_error("kint: four-centre device class not compiled (KINT_DEV_MAX_L)");
-    else if constexpr (dev_class(LA(), LB()))
-      eri_tables_dev<LA(), LB()>(c, pure, pure_b);
-  });
-  if (!f32)
+  if (c.etab.extent(0) != ne) {
+    c.etab = Kokkos::View<double *, MemSpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("kint::eri::etab")), ne);
+    dispatch_class<max_l_aux + 1>(c.la, c.lb, [&](auto LA, auto LB) {
+      if constexpr (!dev_built(LA(), LB()))
+        throw std::runtime_error("kint: four-centre device class not compiled (KINT_DEV_MAX_L)");
+      else if constexpr (dev_class(LA(), LB()))
+        eri_tables_dev<LA(), LB()>(c, pure, pure_b);
+    });
+  }
+  if (!f32 || c.etab_f.extent(0) == ne)
     return;
   // float copies; P as hi + lo
   c.etab_f = Kokkos::View<float *, MemSpace>(
@@ -121,6 +123,18 @@ void eri_make_tables(EriDevClass &c, bool pure, bool pure_b, bool f32) {
         o[17] = 0.0f;
       });
 }
+
+namespace {
+void ensure_dev_tables(const ERIPlan::Impl &im, bool f32) {
+  if (im.dev_etab_ready && (!f32 || im.dev_etab_f32))
+    return;
+  for (auto &c : im.dev)
+    eri_make_tables(c, im.ao.pure(), im.pure_b(), f32);
+  im.dev_etab_ready = true;
+  if (f32)
+    im.dev_etab_f32 = true;
+}
+} // namespace
 
 int eri_launch_dev(EriDevArgs &a, int la, int lb, int lc, int ld, bool f32) {
   int nseg = 1;
@@ -176,12 +190,10 @@ Matrix eri_jk_gradient(const ERIPlan::Impl &im, const Matrix &DJ, const std::vec
                        double jf, double kf, double cut, double cut32, double *energy) {
   const int nsh = im.ao.nshells();
   Laps laps;
-  // the classes with their E tables, for this call only
-  auto dev = im.dev;
   const bool f32 = cut >= 0.0 && cut32 > cut;
   if (cut >= 0.0)
-    for (auto &c : dev)
-      eri_make_tables(c, im.ao.pure(), im.pure_b(), f32);
+    ensure_dev_tables(im, f32);
+  const auto &dev = im.dev;
   Kokkos::View<float *, MemSpace> DJf, DKf[2];
   if (f32) {
     DJf = to_f32(DJ);
@@ -302,14 +314,14 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
   const int n = im.ao.nbf();
   const double cut32 = im.fp32_jk;
   const bool f32 = cut32 > cut;
-  auto dev = im.dev;
-  for (auto &c : dev)
-    eri_make_tables(c, pure, im.pure_b(), f32);
+  ensure_dev_tables(im, f32);
+  const auto &dev = im.dev;
+  if (im.j_owner.empty())
+    im.j_owner.resize(dev.size());
   const auto first_bf = im.ao.device().first_bf;
   const double *Dp = D.data();
-  // per class: primitive -> pair, rho, deg max|D| per pair
+  // per class: rho, deg max|D| per pair (owner cached on im)
   struct Side {
-    Kokkos::View<int *, MemSpace> owner;
     Kokkos::View<double *, MemSpace> rho, dmax;
     Kokkos::View<float *, MemSpace> rho_f;
   };
@@ -322,10 +334,16 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
     auto &s = side[c];
     const int NH = nherm(d.la + d.lb), TS = eri_etab_size(d.la, d.lb);
     const int nfa = nbf_shell(d.la, pure), nfb = nbf_shell(d.lb, pure);
-    s.owner = Kokkos::View<int *, MemSpace>("kint::eri::owner", d.nprim);
-    s.rho = Kokkos::View<double *, MemSpace>("kint::eri::rho", size_t(d.nprim) * NH);
-    s.dmax = Kokkos::View<double *, MemSpace>("kint::eri::dmax", d.npairs);
-    auto owner = s.owner, po = d.prim_off, sa = d.sa, sb = d.sb;
+    const bool need_owner = im.j_owner[c].extent(0) != size_t(d.nprim);
+    if (need_owner)
+      im.j_owner[c] = Kokkos::View<int *, MemSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::owner"), d.nprim);
+    s.rho = Kokkos::View<double *, MemSpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::rho"), size_t(d.nprim) * NH);
+    s.dmax = Kokkos::View<double *, MemSpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::dmax"), d.npairs);
+    auto owner = im.j_owner[c];
+    auto po = d.prim_off, sa = d.sa, sb = d.sb;
     auto rho = s.rho, dmax = s.dmax;
     auto tab = d.etab;
     double m = 0.0;
@@ -341,7 +359,8 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
           dmax(p) = deg * dm;
           mx = Kokkos::fmax(mx, deg * dm);
           for (int q = po(p); q < po(p + 1); ++q) {
-            owner(q) = p;
+            if (need_owner)
+              owner(q) = p;
             const double *e = &tab(size_t(q) * TS);
             for (int h = 0; h < NH; ++h) {
               double v = 0.0;
@@ -355,7 +374,8 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
         Kokkos::Max<double>(m));
     dmax_all = std::max(dmax_all, m);
     if (f32) {
-      s.rho_f = Kokkos::View<float *, MemSpace>("kint::eri::rho_f", rho.size());
+      s.rho_f = Kokkos::View<float *, MemSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::rho_f"), rho.size());
       auto rf = s.rho_f;
       Kokkos::parallel_for(
           "kint::eri::rho_f", Range<>(0, int(rho.size())),
@@ -401,7 +421,7 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
       if (!ket.npairs)
         continue;
       EriJArgs a{};
-      a.owner = side[x].owner.data();
+      a.owner = im.j_owner[x].data();
       a.kpo = ket.prim_off.data();
       a.bQ = bra.Q.data();
       a.kQ = ket.Q.data();
@@ -481,79 +501,100 @@ void eri_k_device(const ERIPlan::Impl &im, const Matrix &D, Matrix K, double cut
   const bool pure = im.ao.pure();
   const double cut32 = im.fp32_jk;
   const bool f32 = cut32 > cut;
-  auto dev = im.dev;
-  for (auto &c : dev)
-    eri_make_tables(c, pure, im.pure_b(), f32);
+  ensure_dev_tables(im, f32);
+  const auto &dev = im.dev;
   // per class: its shells and each one's entries (pair, partner, first),
-  // pairs in the class's order (by Q, largest first)
-  struct Side {
-    Kokkos::View<int *, MemSpace> sh, off, ent;
-    int nsh{0}, maxprim{0};
-  };
-  std::vector<Side> side(dev.size());
-  for (size_t c = 0; c < dev.size(); ++c) {
-    const auto &d = dev[c];
-    if (!d.npairs)
-      continue;
-    auto sa = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.sa);
-    auto sb = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.sb);
-    std::vector<std::vector<std::array<int, 3>>> by(im.ao.nshells());
-    for (int p = 0; p < d.npairs; ++p) {
-      by[sa(p)].push_back({p, sb(p), 1});
-      if (sb(p) != sa(p))
-        by[sb(p)].push_back({p, sa(p), 0});
-    }
-    std::vector<int> sh, off{0}, ent;
-    for (int x = 0; x < int(by.size()); ++x) {
-      if (by[x].empty())
+  // cached lazily on im so repeated SCF calls pay zero setup or H2D/D2H copy
+  if (im.k_side.empty()) {
+    im.k_side.resize(dev.size());
+    for (size_t c = 0; c < dev.size(); ++c) {
+      const auto &d = dev[c];
+      if (!d.npairs)
         continue;
-      sh.push_back(x);
-      for (auto &e : by[x])
-        ent.insert(ent.end(), e.begin(), e.end());
-      off.push_back(int(ent.size() / 3));
+      auto sa = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.sa);
+      auto sb = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.sb);
+      std::vector<std::vector<std::array<int, 3>>> by(im.ao.nshells());
+      for (int p = 0; p < d.npairs; ++p) {
+        by[sa(p)].push_back({p, sb(p), 1});
+        if (sb(p) != sa(p))
+          by[sb(p)].push_back({p, sa(p), 0});
+      }
+      std::vector<int> sh, off{0}, ent;
+      for (int x = 0; x < int(by.size()); ++x) {
+        if (by[x].empty())
+          continue;
+        sh.push_back(x);
+        for (auto &e : by[x])
+          ent.insert(ent.end(), e.begin(), e.end());
+        off.push_back(int(ent.size() / 3));
+      }
+      auto up = [](const std::vector<int> &v, const char *name) {
+        Kokkos::View<int *, MemSpace> o(name, std::max<size_t>(1, v.size()));
+        Kokkos::deep_copy(
+            Kokkos::subview(o, std::make_pair(size_t(0), v.size())),
+            Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                v.data(), v.size()));
+        return o;
+      };
+      im.k_side[c].sh = up(sh, "kint::eri::ksh");
+      im.k_side[c].off = up(off, "kint::eri::koff");
+      im.k_side[c].ent = up(ent, "kint::eri::kent");
+      im.k_side[c].nsh = int(sh.size());
+      auto po = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.prim_off);
+      for (int p = 0; p < d.npairs; ++p)
+        im.k_side[c].maxprim = std::max(im.k_side[c].maxprim, po(p + 1) - po(p));
     }
-    auto up = [](const std::vector<int> &v, const char *name) {
-      Kokkos::View<int *, MemSpace> o(name, std::max<size_t>(1, v.size()));
-      Kokkos::deep_copy(
-          Kokkos::subview(o, std::make_pair(size_t(0), v.size())),
-          Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-              v.data(), v.size()));
-      return o;
-    };
-    side[c].sh = up(sh, "kint::eri::ksh");
-    side[c].off = up(off, "kint::eri::koff");
-    side[c].ent = up(ent, "kint::eri::kent");
-    side[c].nsh = int(sh.size());
-    auto po = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, d.prim_off);
-    for (int p = 0; p < d.npairs; ++p)
-      side[c].maxprim = std::max(side[c].maxprim, po(p + 1) - po(p));
   }
-  // max |D| over each shell pair
+  const auto &side = im.k_side;
+  // max |D| over each shell pair, and row/global maxima for LinK early exit
   const int nsh = im.ao.nshells();
-  Kokkos::View<double *, MemSpace> dsh("kint::eri::dsh", size_t(nsh) * nsh);
+  if (im.k_dsh.extent(0) != size_t(nsh) * nsh) {
+    im.k_dsh = Kokkos::View<double *, MemSpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::dsh"), size_t(nsh) * nsh);
+    im.k_dsh_max = Kokkos::View<double *, MemSpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::dsh_max"), nsh);
+  }
+  auto dsh = im.k_dsh;
+  auto dsh_max = im.k_dsh_max;
+  double dsh_all = 0.0;
   {
     const auto bd = im.ao.device();
     const int nb = im.ao.nbf();
-    double *ds = dsh.data();
+    double *ds = dsh.data(), *dsm = dsh_max.data();
     const double *Dp = D.data();
-    Kokkos::parallel_for(
-        "kint::eri::dsh", Range<>(0, nsh * nsh), KOKKOS_LAMBDA(const int w) {
-          const int b = w / nsh, d = w % nsh;
-          const int fb = bd.first_bf(b), fd = bd.first_bf(d);
-          const int nb_ = nbf_shell(bd.l(b), pure), nd_ = nbf_shell(bd.l(d), pure);
-          double m = 0.0;
-          for (int j = 0; j < nb_; ++j)
-            for (int l = 0; l < nd_; ++l)
-              m = Kokkos::fmax(m, Kokkos::fabs(Dp[(fb + j) + size_t(nb) * (fd + l)]));
-          ds[w] = m;
-        });
+    Kokkos::parallel_reduce(
+        "kint::eri::dsh", Range<>(0, nsh),
+        KOKKOS_LAMBDA(const int b, double &gm) {
+          const int fb = bd.first_bf(b), nb_ = nbf_shell(bd.l(b), pure);
+          double rm = 0.0;
+          for (int d = 0; d < nsh; ++d) {
+            const int fd = bd.first_bf(d), nd_ = nbf_shell(bd.l(d), pure);
+            double m = 0.0;
+            for (int j = 0; j < nb_; ++j)
+              for (int l = 0; l < nd_; ++l)
+                m = Kokkos::fmax(m, Kokkos::fabs(Dp[(fb + j) + size_t(nb) * (fd + l)]));
+            ds[size_t(b) * nsh + d] = m;
+            rm = Kokkos::fmax(rm, m);
+          }
+          dsm[b] = rm;
+          gm = Kokkos::fmax(gm, rm);
+        },
+        Kokkos::Max<double>(dsh_all));
+  }
+  if (dsh_all == 0.0) {
+    Kokkos::deep_copy(K, 0.0);
+    return;
   }
   // The class pairs' launches are small: they run on several streams at
   // once, each stream into its own copy of K, the copies summed in order.
   const auto &streams = eri_streams();
   const int ns = int(streams.size());
   const size_t nn = size_t(im.ao.nbf()) * im.ao.nbf();
-  Kokkos::View<double *, MemSpace> Ks("kint::eri::K_streams", ns * nn);
+  if (im.k_streams_buf.extent(0) != ns * nn)
+    im.k_streams_buf = Kokkos::View<double *, MemSpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::K_streams"), ns * nn);
+  auto Ks = im.k_streams_buf;
+  Kokkos::deep_copy(Ks, 0.0);
   ExecSpace().fence();
   const auto &bd = im.ao.device();
   Laps laps;
@@ -593,6 +634,8 @@ void eri_k_device(const ERIPlan::Impl &im, const Matrix &D, Matrix K, double cut
       a.boys_f32 = BoysTable::instance().data_f32.data();
       a.D = D.data();
       a.dsh = dsh.data();
+      a.dsh_max = dsh_max.data();
+      a.dsh_all = dsh_all;
       a.bmaxprim = side[x].maxprim;
       a.kmaxprim = side[y].maxprim;
       a.nfx_max = std::max(nbf_shell(bra.la, pure), nbf_shell(bra.lb, pure));

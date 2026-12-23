@@ -103,7 +103,8 @@ template <int LA, int LB, int LC, int LD> struct Eri4cGradKernel {
         const auto c = cart_powers(lf, kf);
         const int k = nherm(lf - 1) - nherm(FLO - 1) + kf;
         reg_blocks_ct<NHR, RB>([&](auto h0c, auto bs) {
-          constexpr int HB = decltype(bs)::value, h0 = decltype(h0c)::value;
+          constexpr int HB = decltype(bs)::value;
+          const int h0 = int(h0c);
           vd rr[HB];
 #pragma GCC unroll 20
           for (int j = 0; j < HB; ++j)
