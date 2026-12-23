@@ -113,15 +113,25 @@ Template make_template(int Z, int level, int bs) {
   return t;
 }
 
-// Becke cell function of atom b at r, with the Treutler-Ahlrichs size
-// adjustment; atoms(i) = x, y, z, sqrt(Bragg radius).
+// Becke switching factor s(nu_bc) = 0.5 * (1 - f3(nu_bc)) from distances
+// rb, rc and precomputed (1 / R_bc, a_ta(b, c)).
+KINT_FN double becke_s(double rb, double rc, double invR, double a_ta) {
+  double nu = (rb - rc) * invR;
+  nu += a_ta * (1.0 - nu * nu);
+  nu = 0.5 * (3.0 - nu * nu) * nu;
+  nu = 0.5 * (3.0 - nu * nu) * nu;
+  nu = 0.5 * (3.0 - nu * nu) * nu;
+  return 0.5 * (1.0 - nu);
+}
+
+// Becke cell function fallback for very large atom counts (no pair table).
 KINT_FN double becke_cell(const Kokkos::View<const double *[4], MemSpace> &atoms, int b, double x,
-                          double y, double z) {
+                          double y, double z, double thresh = 0.0) {
   const int n = int(atoms.extent(0));
   const double bx = atoms(b, 0), by = atoms(b, 1), bz = atoms(b, 2);
   const double rb = Kokkos::sqrt((x - bx) * (x - bx) + (y - by) * (y - by) + (z - bz) * (z - bz));
   double p = 1.0;
-  for (int c = 0; c < n && p > 0.0; ++c) {
+  for (int c = 0; c < n && p > thresh; ++c) {
     if (c == b)
       continue;
     const double cx = atoms(c, 0), cy = atoms(c, 1), cz = atoms(c, 2);
@@ -139,7 +149,91 @@ KINT_FN double becke_cell(const Kokkos::View<const double *[4], MemSpace> &atoms
       nu = 0.5 * (3.0 - nu * nu) * nu;
     p *= 0.5 * (1.0 - nu);
   }
+  return p > thresh ? p : 0.0;
+}
+
+KINT_FN double becke_eval_cell(
+    const double *r, const Kokkos::View<const double **, Kokkos::LayoutRight, MemSpace> &pair,
+    int na, int a, int nearest, int b, double thresh) {
+  const double rb = r[b];
+  double p = 1.0;
+  if (nearest != b) {
+    p *= becke_s(rb, r[nearest], pair(b, 2 * nearest), pair(b, 2 * nearest + 1));
+    if (p <= thresh)
+      return 0.0;
+  }
+  if (a != b && a != nearest) {
+    p *= becke_s(rb, r[a], pair(b, 2 * a), pair(b, 2 * a + 1));
+    if (p <= thresh)
+      return 0.0;
+  }
+  for (int c = 0; c < na; ++c) {
+    if (c == b || c == nearest || c == a)
+      continue;
+    p *= becke_s(rb, r[c], pair(b, 2 * c), pair(b, 2 * c + 1));
+    if (p <= thresh)
+      return 0.0;
+  }
   return p;
+}
+
+template <int MAX_A>
+void becke_partition_cached(
+    const Kokkos::View<const double *[4], MemSpace> &catoms,
+    const Kokkos::View<const double **, Kokkos::LayoutRight, MemSpace> &pair,
+    const Kokkos::View<const double *[4], MemSpace> &d_tmpl,
+    const Kokkos::View<const int *, MemSpace> &d_pt_atom,
+    const Kokkos::View<const int *, MemSpace> &d_pt_tmpl,
+    const Kokkos::View<double *[4], MemSpace> &raw, const Kokkos::View<int *, MemSpace> &keep,
+    int nraw, double cutoff) {
+  const int na = int(catoms.extent(0));
+  Kokkos::parallel_for(
+      "kint::grid::becke", Range<>(0, nraw), KOKKOS_LAMBDA(const int g) {
+        const int a = d_pt_atom(g), t = d_pt_tmpl(g);
+        const double x = catoms(a, 0) + d_tmpl(t, 0), y = catoms(a, 1) + d_tmpl(t, 1),
+                     z = catoms(a, 2) + d_tmpl(t, 2);
+        double r[MAX_A];
+        int nearest = 0;
+        double rmin = 1e300;
+        for (int b = 0; b < na; ++b) {
+          const double dx = x - catoms(b, 0), dy = y - catoms(b, 1), dz = z - catoms(b, 2);
+          const double rb = Kokkos::sqrt(dx * dx + dy * dy + dz * dz);
+          r[b] = rb;
+          if (rb < rmin) {
+            rmin = rb;
+            nearest = b;
+          }
+        }
+        double frac = 0.0;
+        const double pa = becke_eval_cell(r, pair, na, a, nearest, a, 0.0);
+        if (pa > 0.0) {
+          double sum = pa;
+          bool dropped = false;
+          if (nearest != a) {
+            sum += becke_eval_cell(r, pair, na, a, nearest, nearest, 1e-20 * sum);
+            if (cutoff > 0.0 && pa < cutoff * sum)
+              dropped = true;
+          }
+          if (!dropped) {
+            for (int b = 0; b < na; ++b) {
+              if (b == a || b == nearest)
+                continue;
+              sum += becke_eval_cell(r, pair, na, a, nearest, b, 1e-20 * sum);
+              if (cutoff > 0.0 && pa < cutoff * sum) {
+                dropped = true;
+                break;
+              }
+            }
+          }
+          if (!dropped)
+            frac = pa / sum;
+        }
+        raw(g, 0) = x;
+        raw(g, 1) = y;
+        raw(g, 2) = z;
+        raw(g, 3) = d_tmpl(t, 3) * frac;
+        keep(g) = cutoff > 0.0 ? (frac >= cutoff) : 1;
+      });
 }
 
 } // namespace
@@ -172,15 +266,18 @@ MolecularGrid MolecularGrid::cosx(const std::vector<Atom> &atoms, int level, Gri
   const int nraw = int(pt_atom.size()), nrb = int(raw_batch.size()) - 1;
 
   auto up_i = [](const std::vector<int> &v, const char *name) {
-    Kokkos::View<int *, MemSpace> d(name, v.size());
+    Kokkos::View<int *, MemSpace> d(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string(name)), v.size());
     auto h = Kokkos::create_mirror_view(d);
     for (size_t i = 0; i < v.size(); ++i)
       h(i) = v[i];
     Kokkos::deep_copy(d, h);
     return d;
   };
-  Kokkos::View<double *[4], MemSpace> d_tmpl("kint::grid::templates", tp.size() / 4);
-  Kokkos::View<double *[4], MemSpace> d_atoms("kint::grid::atoms", na);
+  Kokkos::View<double *[4], MemSpace> d_tmpl(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::grid::templates"), tp.size() / 4);
+  Kokkos::View<double *[4], MemSpace> d_atoms(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::grid::atoms"), na);
   {
     auto h = Kokkos::create_mirror_view(d_tmpl);
     for (size_t k = 0; k < tp.size() / 4; ++k)
@@ -200,29 +297,79 @@ MolecularGrid MolecularGrid::cosx(const std::vector<Atom> &atoms, int level, Gri
   auto d_raw_batch = up_i(raw_batch, "kint::grid::raw_batch");
 
   // Partitioned points and which survive the cutoff.
-  Kokkos::View<double *[4], MemSpace> raw("kint::grid::raw", nraw);
+  Kokkos::View<double *[4], MemSpace> raw(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::grid::raw"), nraw);
   Kokkos::View<int *, MemSpace> keep("kint::grid::keep", nraw + 1);
   const double cutoff = opts.partition_cutoff;
   Kokkos::View<const double *[4], MemSpace> catoms = d_atoms;
-  Kokkos::parallel_for(
-      "kint::grid::becke", Range<>(0, nraw), KOKKOS_LAMBDA(const int g) {
-        const int a = d_pt_atom(g), t = d_pt_tmpl(g);
-        const double x = catoms(a, 0) + d_tmpl(t, 0), y = catoms(a, 1) + d_tmpl(t, 1),
-                     z = catoms(a, 2) + d_tmpl(t, 2);
-        double frac = 0.0;
-        const double pa = becke_cell(catoms, a, x, y, z);
-        if (pa > 0.0) {
-          double sum = 0.0;
-          for (int b = 0; b < int(catoms.extent(0)); ++b)
-            sum += b == a ? pa : becke_cell(catoms, b, x, y, z);
-          frac = pa / sum;
+  if (na <= 512) {
+    // Precompute interatomic inverse distances and Treutler-Ahlrichs shift
+    // parameters once so the per-point Becke kernel needs only na sqrts and
+    // zero divisions inside the atom-pair loop.
+    Kokkos::View<double **, Kokkos::LayoutRight, MemSpace> d_pair(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::grid::pair"), na, 2 * na);
+    auto hp = Kokkos::create_mirror_view(d_pair);
+    std::vector<double> rad(na);
+    for (int a = 0; a < na; ++a)
+      rad[a] = std::sqrt(bragg_radius_bohr(atoms[a].Z));
+    for (int b = 0; b < na; ++b) {
+      for (int c = 0; c < na; ++c) {
+        if (b == c) {
+          hp(b, 2 * c) = 0.0;
+          hp(b, 2 * c + 1) = 0.0;
+          continue;
         }
-        raw(g, 0) = x;
-        raw(g, 1) = y;
-        raw(g, 2) = z;
-        raw(g, 3) = d_tmpl(t, 3) * frac;
-        keep(g) = cutoff > 0.0 ? (frac >= cutoff) : 1;
-      });
+        const double dx = atoms[b].r[0] - atoms[c].r[0], dy = atoms[b].r[1] - atoms[c].r[1],
+                     dz = atoms[b].r[2] - atoms[c].r[2];
+        const double R = std::sqrt(dx * dx + dy * dy + dz * dz);
+        hp(b, 2 * c) = R > 0.0 ? 1.0 / R : 0.0;
+        const double chi = rad[b] / rad[c];
+        double a_ta = 0.0;
+        if (std::abs(chi - 1.0) > 1e-14) {
+          const double u = (chi - 1.0) / (chi + 1.0);
+          a_ta = std::clamp(u / (u * u - 1.0), -0.5, 0.5);
+        }
+        hp(b, 2 * c + 1) = a_ta;
+      }
+    }
+    Kokkos::deep_copy(d_pair, hp);
+    Kokkos::View<const double **, Kokkos::LayoutRight, MemSpace> cpair = d_pair;
+    if (na <= 128)
+      becke_partition_cached<128>(catoms, cpair, d_tmpl, d_pt_atom, d_pt_tmpl, raw, keep, nraw,
+                                  cutoff);
+    else
+      becke_partition_cached<512>(catoms, cpair, d_tmpl, d_pt_atom, d_pt_tmpl, raw, keep, nraw,
+                                  cutoff);
+  } else {
+    Kokkos::parallel_for(
+        "kint::grid::becke", Range<>(0, nraw), KOKKOS_LAMBDA(const int g) {
+          const int a = d_pt_atom(g), t = d_pt_tmpl(g);
+          const double x = catoms(a, 0) + d_tmpl(t, 0), y = catoms(a, 1) + d_tmpl(t, 1),
+                       z = catoms(a, 2) + d_tmpl(t, 2);
+          double frac = 0.0;
+          const double pa = becke_cell(catoms, a, x, y, z);
+          if (pa > 0.0) {
+            double sum = pa;
+            bool dropped = false;
+            for (int b = 0; b < int(catoms.extent(0)); ++b) {
+              if (b == a)
+                continue;
+              sum += becke_cell(catoms, b, x, y, z, 1e-20 * sum);
+              if (cutoff > 0.0 && pa < cutoff * sum) {
+                dropped = true;
+                break;
+              }
+            }
+            if (!dropped)
+              frac = pa / sum;
+          }
+          raw(g, 0) = x;
+          raw(g, 1) = y;
+          raw(g, 2) = z;
+          raw(g, 3) = d_tmpl(t, 3) * frac;
+          keep(g) = cutoff > 0.0 ? (frac >= cutoff) : 1;
+        });
+  }
   // keep -> exclusive prefix (new index), keep(nraw) = total
   Kokkos::parallel_scan(
       "kint::grid::scan_points", Range<>(0, nraw + 1),
