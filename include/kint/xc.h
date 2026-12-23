@@ -117,7 +117,7 @@ struct XCOptions {
   // basis functions it needs as dense GEMMs. Devices need large GEMMs to run
   // near peak; on the host, GEMM rates hold up at small sizes and the fewer
   // functions of a small chunk win.
-  int chunk_points{device_build ? 8192 : 128};
+  int chunk_points{device_build ? 8192 : 256};
   // Arithmetic of the GEMMs rho = phi D phi and V = phi^T W. FP64 is fp64
   // accurate (emulated with integer tensor cores where native fp64 is slow).
   // Mixed forms V's product in fp32: V carries ~1e-7 relative error, which

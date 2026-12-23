@@ -19,8 +19,10 @@ set(KINT_SOURCES
   eri/eri.cpp
   df/df.cpp df/srij.cpp
   cosx/cosx.cpp
-  xc/xc.cpp xc/xc_hessian.cpp xc/xc_functional.cpp xc/xc_functional_lda.cpp xc/xc_functional_gga.cpp
-  xc/xc_kernel_lda.cpp xc/xc_kernel_gga.cpp xc/xc_kernel_mgga.cpp
+  xc/xc.cpp xc/xc_hessian.cpp xc/xc_hessian_common.cpp xc/xc_hessian_gga.cpp
+  xc/xc_hessian_gga_pol.cpp xc/xc_hessian_mgga.cpp xc/xc_hessian_mgga_pol.cpp
+  xc/xc_functional.cpp xc/xc_functional_lda.cpp xc/xc_functional_gga.cpp
+  xc/xc_kernel_lda.cpp xc/xc_kernel_gga.cpp xc/xc_kernel_mgga.cpp xc/xc_kernel_mgga_pol.cpp
   xc/xc_functional_mgga.cpp
   grid/molecular_grid.cpp grid/cosx_tables.cpp grid/becke_hessian.cpp
   linalg/ozaki.cpp)

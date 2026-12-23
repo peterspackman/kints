@@ -10,6 +10,13 @@
 
 namespace kint::detail::xc {
 
+extern template void evaluate<false, Family::GGA>(const Terms &, int, const double *,
+                                                  const double *, const double *, double *,
+                                                  double *, double *, double *);
+extern template void evaluate<true, Family::GGA>(const Terms &, int, const double *, const double *,
+                                                 const double *, double *, double *, double *,
+                                                 double *);
+
 template void evaluate<false, Family::MGGA>(const Terms &, int, const double *, const double *,
                                             const double *, double *, double *, double *, double *);
 template void evaluate<true, Family::MGGA>(const Terms &, int, const double *, const double *,

@@ -57,6 +57,9 @@ struct XCPlan::Impl {
 
   // workspace sized for FP64 only (no fp32 buffers)
   bool sized_fp64{true};
+  template <int K, bool POL>
+  void hessian_impl(const Matrix &Co, int na, const std::vector<int> &shell_atom, double thr,
+                    bool want_h, bool want_f, XCHessianTerms &out) const;
   size_t chunk_bytes(int np, int nf, int ns) const {
     const int nq = gga ? 4 : 1, nqf = mgga ? 4 : 1;
     const size_t pf = size_t(np) * nf;

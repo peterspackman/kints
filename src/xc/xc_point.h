@@ -82,6 +82,31 @@ KINT_FN T eps(int id, const Vars<T> &V, double thr, double omega) {
   return T(0.0);
 }
 
+// Only the primitive meta-GGA functionals: used by the MGGA kernels so
+// LDA/GGA functionals are never instantiated with Dual<7> / Dual2<7> (any
+// LDA/GGA terms inside a meta-GGA composite are dispatched to the GGA kernel).
+template <bool POL, class T>
+KINT_FN T eps_mgga_only(int id, const Vars<T> &V, double thr, double omega) {
+  switch (id) {
+  case mgga_x_tpss:
+    return eps_mgga_x_tpss(V, thr);
+  case mgga_c_tpss:
+    return eps_mgga_c_tpss<POL>(V, thr);
+  case mgga_x_r2scan:
+    return eps_mgga_x_r2scan(V, thr);
+  case mgga_c_r2scan:
+    return eps_mgga_c_r2scan<POL>(V);
+  case hyb_mgga_x_m06_2x:
+    return eps_hyb_mgga_x_m06_2x(V, thr);
+  case mgga_c_m06_2x:
+    return eps_mgga_c_m06_2x<POL>(V, thr);
+  case hyb_mgga_xc_wb97m_v:
+    return eps_hyb_mgga_xc_wb97m_v<POL>(V, thr, omega);
+  default:
+    return T(0.0);
+  }
+}
+
 // One primitive term at a point, accumulated as libxc's mixing does:
 // exc += f eps, vrho += f d(n eps)/drho, vsigma += f d(n eps)/dsigma,
 // vtau += f d(n eps)/dtau. Each term reads its inputs as its own family
@@ -97,16 +122,15 @@ KINT_FN void accumulate(int id, double f, double omega, const double *rho, const
   const double dens = POL ? rho[0] + rho[1] : rho[0];
   if (dens < thr)
     return;
+  Dual<N> e;
   Vars<Dual<N>> V;
   if constexpr (FAM == Family::MGGA) {
-    if (family(id) == Family::MGGA)
-      V = make_vars<POL, Family::MGGA, Dual<N>>(rho, sigma, tau, thr);
-    else
-      V = make_vars<POL, INPUTS, Dual<N>>(rho, sigma, tau, thr);
+    V = make_vars<POL, Family::MGGA, Dual<N>>(rho, sigma, tau, thr);
+    e = eps_mgga_only<POL>(id, V, thr, omega);
   } else {
     V = make_vars<POL, INPUTS, Dual<N>>(rho, sigma, tau, thr);
+    e = eps<POL, FAM>(id, V, thr, omega);
   }
-  const Dual<N> e = eps<POL, FAM>(id, V, thr, omega);
   const Dual<N> ne = V.n * e;
   exc += f * e.v;
   for (int s = 0; s < NS; ++s)
@@ -147,8 +171,38 @@ template <bool POL, Family FAM> struct EvaluateKernel {
 template <bool POL, Family FAM>
 void evaluate(const Terms &t, int n, const double *rho, const double *sigma, const double *tau,
               double *exc, double *vrho, double *vsigma, double *vtau) {
-  Kokkos::parallel_for("kint::xc::functional", Range<>(0, n),
-                       EvaluateKernel<POL, FAM>{t, rho, sigma, tau, exc, vrho, vsigma, vtau});
+  if constexpr (FAM == Family::MGGA) {
+    Terms tm{}, tg{};
+    for (int k = 0; k < t.n; ++k) {
+      Terms &dst = family(t.id[k]) == Family::MGGA ? tm : tg;
+      dst.id[dst.n] = t.id[k];
+      dst.f[dst.n] = t.f[k];
+      dst.omega[dst.n] = t.omega[k];
+      ++dst.n;
+    }
+    Kokkos::parallel_for("kint::xc::functional", Range<>(0, n),
+                         EvaluateKernel<POL, FAM>{tm, rho, sigma, tau, exc, vrho, vsigma, vtau});
+    if (tg.n > 0) {
+      constexpr int NS = POL ? 2 : 1, NG = POL ? 3 : 1;
+      Kokkos::View<double *, MemSpace> eg("kint::xc::eg", std::max(n, 1));
+      Kokkos::View<double *, MemSpace> vrg("kint::xc::vrg", std::max(NS * n, 1));
+      Kokkos::View<double *, MemSpace> vsg("kint::xc::vsg", std::max(NG * n, 1));
+      evaluate<POL, Family::GGA>(tg, n, rho, sigma, nullptr, eg.data(), vrg.data(), vsg.data(),
+                                 nullptr);
+      const double *ep = eg.data(), *vrp = vrg.data(), *vsp = vsg.data();
+      Kokkos::parallel_for(
+          "kint::xc::add_gga", Range<>(0, n), KOKKOS_LAMBDA(const int i) {
+            exc[i] += ep[i];
+            for (int q = 0; q < NS; ++q)
+              vrho[size_t(NS) * i + q] += vrp[size_t(NS) * i + q];
+            for (int q = 0; q < NG; ++q)
+              vsigma[size_t(NG) * i + q] += vsp[size_t(NG) * i + q];
+          });
+    }
+  } else {
+    Kokkos::parallel_for("kint::xc::functional", Range<>(0, n),
+                         EvaluateKernel<POL, FAM>{t, rho, sigma, tau, exc, vrho, vsigma, vtau});
+  }
 }
 
 // The kernel of one primitive term at a point: v2 += f d2(n eps).
@@ -161,16 +215,14 @@ KINT_FN void accumulate_kernel(int id, double f, double omega, const double *rho
   const double dens = POL ? rho[0] + rho[1] : rho[0];
   if (dens < thr)
     return;
-  Vars<Dual2<N>> V;
+  Dual2<N> ne;
   if constexpr (FAM == Family::MGGA) {
-    if (family(id) == Family::MGGA)
-      V = make_vars<POL, Family::MGGA, Dual2<N>>(rho, sigma, tau, thr);
-    else
-      V = make_vars<POL, INPUTS, Dual2<N>>(rho, sigma, tau, thr);
+    const Vars<Dual2<N>> V = make_vars<POL, Family::MGGA, Dual2<N>>(rho, sigma, tau, thr);
+    ne = V.n * eps_mgga_only<POL>(id, V, thr, omega);
   } else {
-    V = make_vars<POL, INPUTS, Dual2<N>>(rho, sigma, tau, thr);
+    const Vars<Dual2<N>> V = make_vars<POL, INPUTS, Dual2<N>>(rho, sigma, tau, thr);
+    ne = V.n * eps<POL, FAM>(id, V, thr, omega);
   }
-  const Dual2<N> ne = V.n * eps<POL, FAM>(id, V, thr, omega);
   for (int k = 0; k < Dual2<N>::NH; ++k)
     v2[k] += f * ne.h[k];
 }
@@ -196,8 +248,39 @@ template <bool POL, Family FAM> struct KernelKernel {
 template <bool POL, Family FAM>
 void evaluate_kernel(const Terms &t, int n, const double *rho, const double *sigma,
                      const double *tau, double *v2) {
-  Kokkos::parallel_for("kint::xc::kernel", Range<>(0, n),
-                       KernelKernel<POL, FAM>{t, rho, sigma, tau, v2});
+  if constexpr (FAM == Family::MGGA) {
+    Terms tm{}, tg{};
+    for (int k = 0; k < t.n; ++k) {
+      Terms &dst = family(t.id[k]) == Family::MGGA ? tm : tg;
+      dst.id[dst.n] = t.id[k];
+      dst.f[dst.n] = t.f[k];
+      dst.omega[dst.n] = t.omega[k];
+      ++dst.n;
+    }
+    Kokkos::parallel_for("kint::xc::kernel", Range<>(0, n),
+                         KernelKernel<POL, FAM>{tm, rho, sigma, tau, v2});
+    if (tg.n > 0) {
+      constexpr int MG = kernel_inputs(POL, Family::GGA);
+      constexpr int MM = kernel_inputs(POL, Family::MGGA);
+      constexpr int NHG = kernel_size(POL, Family::GGA);
+      constexpr int NHM = kernel_size(POL, Family::MGGA);
+      Kokkos::View<double *, MemSpace> v2g("kint::xc::v2_gga",
+                                           std::max<size_t>(size_t(NHG) * n, 1));
+      evaluate_kernel<POL, Family::GGA>(tg, n, rho, sigma, nullptr, v2g.data());
+      const double *gp = v2g.data();
+      Kokkos::parallel_for(
+          "kint::xc::add_kernel_gga", Range<>(0, n), KOKKOS_LAMBDA(const int i) {
+            const double *src = gp + size_t(NHG) * i;
+            double *dst = v2 + size_t(NHM) * i;
+            for (int a = 0, q = 0; a < MG; ++a)
+              for (int b = a; b < MG; ++b, ++q)
+                dst[a * MM - a * (a - 1) / 2 + (b - a)] += src[q];
+          });
+    }
+  } else {
+    Kokkos::parallel_for("kint::xc::kernel", Range<>(0, n),
+                         KernelKernel<POL, FAM>{t, rho, sigma, tau, v2});
+  }
 }
 
 } // namespace kint::detail::xc

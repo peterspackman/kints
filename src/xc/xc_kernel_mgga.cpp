@@ -1,4 +1,6 @@
-// XC kernels (second derivatives) of the meta-GGA functionals (unpolarized and polarized).
+// XC kernels (second derivatives) of the unpolarized meta-GGA functionals.
+// Polarized meta-GGA kernels compile in xc_kernel_mgga_pol.cpp so they build
+// in parallel.
 //
 // No fused multiply-add contraction here: near full spin polarisation the
 // functionals form 1 - z by cancellation, and their derivatives with respect
@@ -10,9 +12,10 @@
 
 namespace kint::detail::xc {
 
+extern template void evaluate_kernel<false, Family::GGA>(const Terms &, int, const double *,
+                                                         const double *, const double *, double *);
+
 template void evaluate_kernel<false, Family::MGGA>(const Terms &, int, const double *,
                                                  const double *, const double *, double *);
-template void evaluate_kernel<true, Family::MGGA>(const Terms &, int, const double *,
-                                                const double *, const double *, double *);
 
 } // namespace kint::detail::xc

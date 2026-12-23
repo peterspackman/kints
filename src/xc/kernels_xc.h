@@ -4,6 +4,9 @@
 // weighted potential factors W with V = X^T W.
 #include <kint/basis.h>
 #include <kint/core/spherical.h>
+#if !KINT_DEVICE
+#include <kint/core/simd.h>
+#endif
 #include <type_traits>
 
 namespace kint::detail::xc {
@@ -138,14 +141,20 @@ template <int DERIV, typename T = double> struct Collocation {
     // the products with the coefficient and exponent stay double: rounding
     // either to float would bias every point alike.
     T R = 0, dR = 0, ddR = 0, dddR = 0;
+    bool any = false;
     const int p0 = bs.first_prim(s);
     for (int p = p0; p < p0 + bs.nprim(s); ++p) {
       const double a = bs.exponent(p), e = a * r2;
       if (e < 46.0) {
+        any = true;
         double t;
         if constexpr (std::is_same_v<T, float>) {
           const float ef = float(e), de = float(e - double(ef));
+#if defined(__CUDA_ARCH__)
+          t = bs.coefficient(p) * double(__expf(-ef) * (1.0f - de));
+#else
           t = bs.coefficient(p) * double(Kokkos::exp(-ef) * (1.0f - de));
+#endif
         } else {
           t = bs.coefficient(p) * Kokkos::exp(-e);
         }
@@ -156,9 +165,21 @@ template <int DERIV, typename T = double> struct Collocation {
           dddR -= T(8.0 * a * a * a * t);
       }
     }
-    const T ddt[3] = {T(dd[0]), T(dd[1]), T(dd[2])};
     const int col = first[k];
-    switch (bs.l(s)) {
+    const int l = bs.l(s);
+    if (!any) {
+      const int nf = nbf_shell(l, pure);
+      const size_t base = g + size_t(ld) * col;
+#pragma unroll
+      for (int q = 0; q < NQ; ++q) {
+        T *o = X + q * blk + base;
+        for (int f = 0; f < nf; ++f)
+          o[size_t(ld) * f] = T(0);
+      }
+      return;
+    }
+    const T ddt[3] = {T(dd[0]), T(dd[1]), T(dd[2])};
+    switch (l) {
     case 0:
       shell_values<0>(g, col, ddt, R, dR, ddR, dddR);
       break;
@@ -179,6 +200,173 @@ template <int DERIV, typename T = double> struct Collocation {
     }
   }
 };
+
+#if !KINT_DEVICE
+// Host SIMD collocation (DERIV = 0, 1, 2): processes simd::W consecutive grid
+// points per shell in tiles of TILE points so shell metadata is loaded once
+// and stores are contiguous unit-stride vectors with zero false sharing.
+template <int DERIV, typename T = double> struct CollocationSimd {
+  static constexpr int NQ = DERIV == 0 ? 1 : DERIV == 1 ? 4 : 10;
+  static constexpr int W = simd::W;
+  static constexpr int TILE = 64;
+  Basis::Device bs;
+  bool pure;
+  const double *pts;
+  const int *shell;
+  const int *first;
+  int np, ntiles, ld;
+  size_t blk;
+  T *X;
+
+  static void store_lanes(T *dst, simd::vd v, int len) {
+    if constexpr (std::is_same_v<T, double>) {
+      if (len == W) {
+        std::memcpy(dst, &v.v, sizeof(v.v));
+        return;
+      }
+    }
+    for (int j = 0; j < len; ++j)
+      dst[j] = T(v[j]);
+  }
+
+  template <int L, bool PURE>
+  void shell_values(int g0, int len, int col, const simd::vd *dd, simd::vd R, simd::vd dR,
+                    simd::vd ddR) const {
+    using vd = simd::vd;
+    constexpr int NC = ncart(L);
+    vd c[NQ][NC];
+    for (int k = 0; k < NC; ++k) {
+      const auto pw = cart_powers(L, k);
+      const int e[3] = {pw.x, pw.y, pw.z};
+      vd m[3][3];
+      for (int d = 0; d < 3; ++d) {
+        vd xn(1.0), xn1(0.0), xn2(0.0);
+        for (int i = 0; i < e[d]; ++i) {
+          xn2 = xn1;
+          xn1 = xn;
+          xn *= dd[d];
+        }
+        m[d][0] = xn;
+        m[d][1] = double(e[d]) * xn1;
+        m[d][2] = double(e[d] * (e[d] - 1)) * xn2;
+      }
+      const vd P = m[0][0] * m[1][0] * m[2][0];
+      c[0][k] = P * R;
+      if constexpr (DERIV >= 1) {
+        vd Pd[3];
+        for (int d = 0; d < 3; ++d) {
+          const int e1 = (d + 1) % 3, e2 = (d + 2) % 3;
+          Pd[d] = m[d][1] * m[e1][0] * m[e2][0];
+          c[1 + d][k] = Pd[d] * R + P * dd[d] * dR;
+        }
+        if constexpr (DERIV >= 2) {
+          constexpr int I[6] = {0, 0, 0, 1, 1, 2}, J[6] = {0, 1, 2, 1, 2, 2};
+          for (int h = 0; h < 6; ++h) {
+            const int i = I[h], j = J[h];
+            vd Pij;
+            if (i == j) {
+              const int e1 = (i + 1) % 3, e2 = (i + 2) % 3;
+              Pij = m[i][2] * m[e1][0] * m[e2][0];
+            } else {
+              const int o = 3 - i - j;
+              Pij = m[i][1] * m[j][1] * m[o][0];
+            }
+            c[4 + h][k] = Pij * R + (Pd[i] * dd[j] + Pd[j] * dd[i]) * dR +
+                          P * (dd[i] * dd[j] * ddR + (i == j ? dR : vd(0.0)));
+          }
+        }
+      }
+    }
+    const size_t base = g0 + size_t(ld) * col;
+    for (int q = 0; q < NQ; ++q) {
+      T *o = X + q * blk + base;
+      if constexpr (PURE) {
+        generated::SphTransform<L>::apply(
+            [&](int k) { return c[q][k]; },
+            [&](int f, vd v) { store_lanes(o + size_t(ld) * f, v, len); });
+      } else {
+        for (int k = 0; k < NC; ++k)
+          store_lanes(o + size_t(ld) * k, c[q][k], len);
+      }
+    }
+  }
+
+  template <int L>
+  void dispatch_pure(int g0, int len, int col, const simd::vd *dd, simd::vd R, simd::vd dR,
+                     simd::vd ddR) const {
+    if (pure)
+      shell_values<L, true>(g0, len, col, dd, R, dR, ddR);
+    else
+      shell_values<L, false>(g0, len, col, dd, R, dR, ddR);
+  }
+
+  void operator()(const int idx) const {
+    using vd = simd::vd;
+    const int k = idx / ntiles, tile = idx % ntiles;
+    const int s = shell[k], col = first[k], l = bs.l(s);
+    const int nf = nbf_shell(l, pure);
+    const int p0 = bs.first_prim(s), np_s = bs.nprim(s);
+    const double cx = bs.center(s, 0), cy = bs.center(s, 1), cz = bs.center(s, 2);
+    const int tg0 = tile * TILE, tg1 = tg0 + TILE < np ? tg0 + TILE : np;
+    for (int g0 = tg0; g0 < tg1; g0 += W) {
+      const int len = g0 + W <= tg1 ? W : tg1 - g0;
+      vd dd[3];
+      for (int j = 0; j < W; ++j) {
+        const int g = g0 + (j < len ? j : 0);
+        dd[0].set(j, pts[4 * size_t(g)] - cx);
+        dd[1].set(j, pts[4 * size_t(g) + 1] - cy);
+        dd[2].set(j, pts[4 * size_t(g) + 2] - cz);
+      }
+      const vd r2 = dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2];
+      vd R(0.0), dR(0.0), ddR(0.0);
+      bool any = false;
+      for (int p = p0; p < p0 + np_s; ++p) {
+        const double a = bs.exponent(p);
+        const vd e = a * r2;
+        const auto m = e < vd(46.0);
+        if (simd::none(m))
+          continue;
+        any = true;
+        const vd t = simd::select(m, bs.coefficient(p) * simd::exp(-e), vd(0.0));
+        R += t;
+        if constexpr (DERIV >= 1)
+          dR -= (2.0 * a) * t;
+        if constexpr (DERIV >= 2)
+          ddR += (4.0 * a * a) * t;
+      }
+      if (!any) {
+        const size_t base = g0 + size_t(ld) * col;
+        for (int q = 0; q < NQ; ++q) {
+          T *o = X + q * blk + base;
+          for (int f = 0; f < nf; ++f)
+            for (int j = 0; j < len; ++j)
+              o[size_t(ld) * f + j] = T(0);
+        }
+        continue;
+      }
+      switch (l) {
+      case 0:
+        dispatch_pure<0>(g0, len, col, dd, R, dR, ddR);
+        break;
+      case 1:
+        dispatch_pure<1>(g0, len, col, dd, R, dR, ddR);
+        break;
+      case 2:
+        dispatch_pure<2>(g0, len, col, dd, R, dR, ddR);
+        break;
+      case 3:
+        dispatch_pure<3>(g0, len, col, dd, R, dR, ddR);
+        break;
+      case 4:
+        dispatch_pure<4>(g0, len, col, dd, R, dR, ddR);
+        break;
+      default:
+        break;
+      }
+    }
+  }
+};
+#endif
 
 // Kernel families: K = 0 LDA, 1 GGA, 2 meta-GGA.
 
@@ -300,14 +488,16 @@ template <int K, typename T = double> struct DensityFactored {
 };
 
 // Either density with a team per P points: S groups of P threads split the
-// sum, and their partial sums are added in group order.
-template <typename Dk> struct DensityTeams {
+// sum, and their partial sums are added in group order. NS specializes the
+// spin count (1 or 2) so unpolarized halves shared-memory usage and doubles
+// occupancy on GPUs.
+template <typename Dk, int NS = 2> struct DensityTeams {
   static constexpr int P = 32, S = 8;
   static constexpr int NV = Dk::NV;
   using Policy = Teams<P * S>;
   using Member = typename Policy::member_type;
   Dk d;
-  KINT_FN static constexpr size_t scratch() { return size_t(S) * P * 2 * NV * sizeof(double); }
+  KINT_FN static constexpr size_t scratch() { return size_t(S) * P * NS * NV * sizeof(double); }
 
   KINT_FN void operator()(const Member &m) const {
     const int lane = m.team_rank() % P, sub = m.team_rank() / P;
@@ -316,19 +506,126 @@ template <typename Dk> struct DensityTeams {
     double acc[2][NV] = {};
     if (g < d.out.np)
       d.partial(g, sub, S, acc);
-    for (int s = 0; s < 2; ++s)
+#pragma unroll
+    for (int s = 0; s < NS; ++s)
+#pragma unroll
       for (int v = 0; v < NV; ++v)
-        sc[((sub * 2 + s) * NV + v) * P + lane] = acc[s][v];
+        sc[((sub * NS + s) * NV + v) * P + lane] = acc[s][v];
     m.team_barrier();
     if (sub == 0 && g < d.out.np) {
       for (int q = 1; q < S; ++q)
-        for (int s = 0; s < 2; ++s)
+#pragma unroll
+        for (int s = 0; s < NS; ++s)
+#pragma unroll
           for (int v = 0; v < NV; ++v)
-            acc[s][v] += sc[((q * 2 + s) * NV + v) * P + lane];
+            acc[s][v] += sc[((q * NS + s) * NV + v) * P + lane];
       d.out.finish(g, acc);
     }
   }
 };
+
+#if !KINT_DEVICE
+// Cache-blocked host density kernels: process B consecutive points per task
+// with f outer and j inner so every read from X and F is unit-stride and
+// auto-vectorizes across AVX-512 lanes.
+template <int K, typename T = double> struct DensityBlocked {
+  static constexpr int NV = K == 0 ? 1 : K == 1 ? 4 : 5;
+  static constexpr int B = 64;
+  const T *X, *F;
+  int ldx, ldf, nf;
+  DensityOut out;
+
+  void operator()(const int blk) const {
+    const int np = out.np, ns = out.ns;
+    const int g0 = blk * B, len = g0 + B <= np ? B : np - g0;
+    double acc[2][NV][B];
+    for (int s = 0; s < ns; ++s)
+      for (int v = 0; v < NV; ++v)
+        for (int j = 0; j < len; ++j)
+          acc[s][v][j] = 0.0;
+    for (int s = 0; s < ns; ++s) {
+      const T *Fs = F + size_t(ldf) * nf * s;
+      for (int f = 0; f < nf; ++f) {
+        const T *x0 = X + g0 + size_t(ldx) * f;
+        const T *f0 = Fs + g0 + size_t(ldf) * f;
+        for (int j = 0; j < len; ++j)
+          acc[s][0][j] += double(x0[j]) * double(f0[j]);
+        if constexpr (K >= 1) {
+          const T *x1 = x0 + np, *x2 = x0 + 2 * size_t(np), *x3 = x0 + 3 * size_t(np);
+          for (int j = 0; j < len; ++j) {
+            const double fv = double(f0[j]);
+            acc[s][1][j] += double(x1[j]) * fv;
+            acc[s][2][j] += double(x2[j]) * fv;
+            acc[s][3][j] += double(x3[j]) * fv;
+          }
+        }
+        if constexpr (K == 2) {
+          const T *x1 = x0 + np, *x2 = x0 + 2 * size_t(np), *x3 = x0 + 3 * size_t(np);
+          const T *f1 = f0 + np, *f2 = f0 + 2 * size_t(np), *f3 = f0 + 3 * size_t(np);
+          for (int j = 0; j < len; ++j)
+            acc[s][4][j] +=
+                double(x1[j]) * double(f1[j]) + double(x2[j]) * double(f2[j]) +
+                double(x3[j]) * double(f3[j]);
+        }
+      }
+    }
+    for (int j = 0; j < len; ++j) {
+      double a[2][NV] = {};
+      for (int s = 0; s < ns; ++s)
+        for (int v = 0; v < NV; ++v)
+          a[s][v] = acc[s][v][j];
+      out.finish(g0 + j, a);
+    }
+  }
+};
+
+template <int K, typename T = double> struct DensityFactoredBlocked {
+  static constexpr int NV = K == 0 ? 1 : K == 1 ? 4 : 5;
+  static constexpr int B = 64;
+  const T *Y;
+  int ldy, k1a, R;
+  DensityOut out;
+
+  void operator()(const int blk) const {
+    const int np = out.np, ns = out.ns;
+    const int g0 = blk * B, len = g0 + B <= np ? B : np - g0;
+    double acc[2][NV][B];
+    for (int s = 0; s < ns; ++s)
+      for (int v = 0; v < NV; ++v)
+        for (int j = 0; j < len; ++j)
+          acc[s][v][j] = 0.0;
+    for (int s = 0; s < ns; ++s) {
+      const int kb = s == 0 ? 0 : k1a, ke = s == 0 ? (ns == 1 ? R : k1a) : R;
+      for (int k = kb; k < ke; ++k) {
+        const T *y0 = Y + g0 + size_t(ldy) * k;
+        for (int j = 0; j < len; ++j) {
+          const double v = double(y0[j]);
+          acc[s][0][j] += v * v;
+        }
+        if constexpr (K >= 1) {
+          const T *y1 = y0 + np, *y2 = y0 + 2 * size_t(np), *y3 = y0 + 3 * size_t(np);
+          for (int j = 0; j < len; ++j) {
+            const double v = double(y0[j]);
+            const double d1 = double(y1[j]), d2 = double(y2[j]), d3 = double(y3[j]);
+            acc[s][1][j] += d1 * v;
+            acc[s][2][j] += d2 * v;
+            acc[s][3][j] += d3 * v;
+            if constexpr (K == 2)
+              acc[s][4][j] += d1 * d1 + d2 * d2 + d3 * d3;
+          }
+        }
+      }
+    }
+    for (int j = 0; j < len; ++j) {
+      double a[2][NV] = {};
+      for (int s = 0; s < ns; ++s)
+        for (int v = 0; v < NV; ++v)
+          a[s][v] = acc[s][v][j];
+      out.finish(g0 + j, a);
+    }
+  }
+};
+#endif
 
 // W_s[g + ldw f] = w_g (vrho_s / 2 X_f + v_s . dX_f), with
 // v_s = 2 vsigma_ss grad rho_s + vsigma_ab grad rho_s' (unpolarized:
@@ -401,6 +698,47 @@ template <int K, typename T, typename TX = double> struct Potential {
     }
   }
 };
+
+#if !KINT_DEVICE
+// Host column-wise Potential: one task per basis function f, unit-stride inner
+// loop over g = 0..np-1 for clean SIMD vectorization and minimal OpenMP overhead.
+template <int K, typename T, typename TX = double> struct PotentialCols {
+  static constexpr int NC = PotentialShape<K>::NC;
+  const TX *X;
+  const T *coef;
+  int ldx, np, nf, ns, ldw;
+  T *W;
+
+  void operator()(const int f) const {
+    const TX *x0 = X + size_t(ldx) * f;
+    const TX *x1 = K >= 1 ? x0 + np : nullptr;
+    const TX *x2 = K >= 1 ? x0 + 2 * size_t(np) : nullptr;
+    const TX *x3 = K >= 1 ? x0 + 3 * size_t(np) : nullptr;
+    for (int s = 0; s < ns; ++s) {
+      const T *c0 = coef + size_t(NC) * s * np;
+      T *w0 = W + size_t(ldw) * nf * s + size_t(ldw) * f;
+      if constexpr (K == 0) {
+        for (int g = 0; g < np; ++g)
+          w0[g] = c0[g] * T(x0[g]);
+      } else {
+        const T *c1 = c0 + np, *c2 = c0 + 2 * size_t(np), *c3 = c0 + 3 * size_t(np);
+        for (int g = 0; g < np; ++g)
+          w0[g] = c0[g] * T(x0[g]) + c1[g] * T(x1[g]) + c2[g] * T(x2[g]) + c3[g] * T(x3[g]);
+        if constexpr (K == 2) {
+          const T *c4 = c0 + 4 * size_t(np);
+          T *w1 = w0 + np, *w2 = w0 + 2 * size_t(np), *w3 = w0 + 3 * size_t(np);
+          for (int g = 0; g < np; ++g) {
+            const T vt = c4[g];
+            w1[g] = vt * T(x1[g]);
+            w2[g] = vt * T(x2[g]);
+            w3[g] = vt * T(x3[g]);
+          }
+        }
+      }
+    }
+  }
+};
+#endif
 
 // The closed-shell response's potential coefficients, in
 // PotentialCoefficients' layout with the perturbations k in place of spins.
