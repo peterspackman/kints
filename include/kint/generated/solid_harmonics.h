@@ -435,7 +435,9 @@ inline constexpr SphTerm sph_terms[] = {
 template <typename V>
 KINT_FN V sph_mul(double c, float hi, float lo, V x) {
   if constexpr (std::is_same_v<V, float>)
-    return Kokkos::fma(lo, x, hi * x);
+    return Kokkos::fma(hi, x, lo * x);
+  else if constexpr (std::is_same_v<scalar_type_t<V>, float>)
+    return fma(V(hi), x, V(lo) * x);
   else
     return V(c) * x;
 }

@@ -107,16 +107,27 @@ def gen_rints(L):
 
 
 def write_rints(outdir):
+    for L in range(L_MAX_R + 1):
+        sub = [HEADER,
+               "#include <kint/core/config.h>\n",
+               "namespace kint::generated {\n",
+               "template <int L, typename T> struct RInts;\n",
+               gen_rints(L),
+               "\n} // namespace kint::generated\n"]
+        with open(os.path.join(outdir, f"rints_{L}.h"), "w") as f:
+            f.write("\n".join(sub))
     parts = [HEADER,
              "#include <kint/core/config.h>\n",
-             "namespace kint::generated {\n",
+             f"#ifndef KINT_RINTS_MAX_L\n#define KINT_RINTS_MAX_L {L_MAX_R}\n#endif\n",
+             "namespace kint::generated {",
              "// R[hermite_index(t,u,v)] for t+u+v <= L, from Fs[n] = (-2a)^n F_n(T);",
              "// S, the scalar type of T, carries the recursion's integer factors.",
-             "template <int L, typename T> struct RInts;\n"]
+             "template <int L, typename T> struct RInts;",
+             "} // namespace kint::generated\n"]
     for L in range(L_MAX_R + 1):
-        parts.append(gen_rints(L))
-        parts.append("")
-    parts.append("} // namespace kint::generated")
+        parts.append(f"#if KINT_RINTS_MAX_L >= {L}")
+        parts.append(f"#include <kint/generated/rints_{L}.h>")
+        parts.append("#endif")
     with open(os.path.join(outdir, "rints.h"), "w") as f:
         f.write("\n".join(parts) + "\n")
 
@@ -195,7 +206,9 @@ def write_solid_harmonics(outdir):
     lines.append("template <typename V>")
     lines.append("KINT_FN V sph_mul(double c, float hi, float lo, V x) {")
     lines.append("  if constexpr (std::is_same_v<V, float>)")
-    lines.append("    return Kokkos::fma(lo, x, hi * x);")
+    lines.append("    return Kokkos::fma(hi, x, lo * x);")
+    lines.append("  else if constexpr (std::is_same_v<scalar_type_t<V>, float>)")
+    lines.append("    return fma(V(hi), x, V(lo) * x);")
     lines.append("  else")
     lines.append("    return V(c) * x;")
     lines.append("}\n")
