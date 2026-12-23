@@ -18,7 +18,7 @@
 namespace kint::detail {
 
 KINT_FN double srij_scale(double p, double g) {
-  return 2.0 * pi * pi * Kokkos::sqrt(pi) / (p * g * Kokkos::sqrt(p + g));
+  return two_pi_5_2 / (p * g * Kokkos::sqrt(p + g));
 }
 
 // sum_{ij} C_ia C_jb B_ij for a pure block B (i over the first shell,
@@ -32,7 +32,7 @@ template <int LA, int LB> KINT_FN void pair_to_cartesian(bool pure, const double
         out[i * NCB + j] = B[i + NCA * j];
     return;
   }
-  constexpr int NA = 2 * LA + 1, NB = 2 * LB + 1;
+  constexpr int NA = 2 * LA + 1;
   double tmp[NA][NCB];
   for (int i = 0; i < NA; ++i)
     for (int b = 0; b < NCB; ++b)
@@ -181,10 +181,11 @@ template <int LAB, int LC> struct SrijForwardKernel {
     for (int64_t q = q0; q < q1; ++q) {
       const int64_t qq = pp_base + q;
       const double p = pp(qq, 0);
+      const double inv_pg = 1.0 / (p + g);
       double R[nherm(L)];
-      hermite_coulomb<L, double>(boys, p * g / (p + g), pp(qq, 1) - C[0], pp(qq, 2) - C[1],
+      hermite_coulomb<L, double>(boys, p * g * inv_pg, pp(qq, 1) - C[0], pp(qq, 2) - C[1],
                                  pp(qq, 3) - C[2], R);
-      const double s = srij_scale(p, g);
+      const double s = two_pi_5_2 * Kokkos::sqrt(inv_pg) / (p * g);
       const double *x = X + x_base + q * NH;
       for (int d2 = lo; d2 <= LC; ++d2)
         for (int t2 = d2; t2 >= 0; --t2)
@@ -233,10 +234,11 @@ template <int LAB, int LC> struct SrijBackwardKernel {
     double u[NH] = {};
     for (int k = k0; k < k1; ++k) {
       const double g = aux.prim(k, 0);
+      const double inv_pg = 1.0 / (p + g);
       double R[nherm(L)];
-      hermite_coulomb<L, double>(boys, p * g / (p + g), P[0] - aux.prim(k, 1),
+      hermite_coulomb<L, double>(boys, p * g * inv_pg, P[0] - aux.prim(k, 1),
                                  P[1] - aux.prim(k, 2), P[2] - aux.prim(k, 3), R);
-      const double s = srij_scale(p, g);
+      const double s = two_pi_5_2 * Kokkos::sqrt(inv_pg) / (p * g);
       const double *tk = T + aux.herm(k);
       for (int d1 = 0; d1 <= LAB; ++d1)
         for (int t1 = d1; t1 >= 0; --t1)

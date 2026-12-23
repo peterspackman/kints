@@ -5,33 +5,43 @@
 
 namespace kint {
 
-ClassPairs ClassPairs::build(const Basis &b) {
+ClassPairs ClassPairs::build(const Basis &b, bool with_bra_prims) {
   const auto &sh = b.shells();
-  std::vector<std::vector<int>> buckets((b.max_l() + 1) * (b.max_l() + 1));
+  const int nl = b.max_l() + 1;
+  std::vector<std::vector<std::array<int, 3>>> buckets(nl * nl);
   for (int i = 0; i < b.nshells(); ++i)
     for (int j = 0; j <= i; ++j) {
       int s0 = i, s1 = j;
       if (sh[s0].l < sh[s1].l)
         std::swap(s0, s1);
-      auto &bk = buckets[sh[s0].l * (b.max_l() + 1) + sh[s1].l];
-      bk.push_back(s0);
-      bk.push_back(s1);
+      const int nsurv = with_bra_prims ? detail::count_surviving_prims(sh[s0], sh[s1]) : 0;
+      buckets[sh[s0].l * nl + sh[s1].l].push_back({nsurv, s0, s1});
     }
   ClassPairs cp;
-  for (int la = 0; la <= b.max_l(); ++la)
+  for (int la = 0; la < nl; ++la)
     for (int lb = 0; lb <= la; ++lb) {
-      const auto &bk = buckets[la * (b.max_l() + 1) + lb];
+      auto &bk = buckets[la * nl + lb];
       if (bk.empty())
         continue;
-      PairList d("kint::pairs", bk.size() / 2);
+      if (with_bra_prims)
+        std::sort(bk.begin(), bk.end());
+      const size_t n = bk.size();
+      PairList d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::pairs"), n);
       auto h = Kokkos::create_mirror_view(d);
-      for (size_t k = 0; k < bk.size() / 2; ++k) {
-        h(k, 0) = bk[2 * k];
-        h(k, 1) = bk[2 * k + 1];
+      for (size_t k = 0; k < n; ++k) {
+        h(k, 0) = bk[k][1];
+        h(k, 1) = bk[k][2];
       }
       Kokkos::deep_copy(d, h);
       cp.classes.push_back({la, lb});
       cp.pairs.push_back(d);
+      if (with_bra_prims) {
+        Kokkos::View<int *, MemSpace> poff;
+        Kokkos::View<double *[12], MemSpace> pdata;
+        detail::build_bra_prims_class(b, bk, poff, pdata);
+        cp.prim_off.push_back(poff);
+        cp.prim_data.push_back(pdata);
+      }
     }
   return cp;
 }
@@ -57,7 +67,7 @@ IntegralPlan::IntegralPlan(const Basis &ao) : m_impl(std::make_unique<Impl>()) {
     throw std::runtime_error("kint: AO angular momentum beyond compiled range");
   m_impl->ao = ao;
   m_impl->boys = BoysTable::instance();
-  m_impl->pairs = ClassPairs::build(ao);
+  m_impl->pairs = ClassPairs::build(ao, device_build);
 }
 IntegralPlan::~IntegralPlan() = default;
 IntegralPlan::IntegralPlan(IntegralPlan &&) noexcept = default;
@@ -126,12 +136,43 @@ void IntegralPlan::multipole(int order, const std::array<double, 3> &origin, Ten
   Kokkos::fence();
 }
 
+#if KINT_DEVICE
+namespace {
+const std::vector<ExecSpace> &coulomb_2c_streams() {
+  static std::vector<ExecSpace> *s = nullptr;
+  if (!s) {
+    s = new std::vector<ExecSpace>(
+        Kokkos::Experimental::partition_space(ExecSpace(), std::vector<int>(8, 1)));
+    Kokkos::push_finalize_hook([] {
+      delete s;
+      s = nullptr;
+    });
+  }
+  return *s;
+}
+} // namespace
+#endif
+
 Matrix IntegralPlan::coulomb_2c(const Basis &aux, double omega) {
   if (aux.max_l() > max_l_aux)
     throw std::runtime_error("kint: aux angular momentum beyond compiled range");
   const auto &boys = BoysTable::instance();
   const auto cp = ClassPairs::build(aux);
-  Matrix out("kint::coulomb_2c", aux.nbf(), aux.nbf());
+  Matrix out(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::coulomb_2c"), aux.nbf(),
+             aux.nbf());
+#if KINT_DEVICE
+  const auto &streams = coulomb_2c_streams();
+  ExecSpace().fence();
+  for (size_t c = 0; c < cp.classes.size(); ++c) {
+    const auto [lp, lq] = cp.classes[c];
+    const auto &sp = streams[c % streams.size()];
+    detail::dispatch_class<max_l_aux + 1>(lp, lq, [&](auto LP, auto LQ) {
+      detail::launch_coulomb_2c<LP(), LQ()>(aux, cp.pairs[c], boys, out, omega * omega, sp);
+    });
+  }
+  for (const auto &sp : streams)
+    sp.fence();
+#else
   for (size_t c = 0; c < cp.classes.size(); ++c) {
     const auto [lp, lq] = cp.classes[c];
     detail::dispatch_class<max_l_aux + 1>(lp, lq, [&](auto LP, auto LQ) {
@@ -139,6 +180,7 @@ Matrix IntegralPlan::coulomb_2c(const Basis &aux, double omega) {
     });
   }
   Kokkos::fence();
+#endif
   return out;
 }
 
@@ -175,9 +217,14 @@ void coulomb_3c(int lc, const Basis &ao, const Basis &aux, const ClassPairs &cp,
     const auto offsets = cp.offsets.empty()
                              ? Kokkos::View<const int64_t *, MemSpace>()
                              : Kokkos::View<const int64_t *, MemSpace>(cp.offsets[c]);
+    Out3c co = out;
+    if (c < cp.prim_off.size()) {
+      co.prim_off = cp.prim_off[c];
+      co.prim_data = cp.prim_data[c];
+    }
     dispatch_l<max_l_aux + 1>(lc, [&](auto LC) {
       dispatch_class<max_l_ao + 1>(la, lb, [&](auto LA, auto LB) {
-        launch_coulomb_3c<LC(), LA(), LB()>(ao, aux, cp.pairs[c], offsets, aux_shells, boys, out);
+        launch_coulomb_3c<LC(), LA(), LB()>(ao, aux, cp.pairs[c], offsets, aux_shells, boys, co);
       });
     });
   }

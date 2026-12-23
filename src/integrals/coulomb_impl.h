@@ -15,10 +15,10 @@ namespace kint::detail {
 
 template <int LP, int LQ>
 void launch_coulomb_2c(const Basis &aux, PairList pairs, const BoysTable &boys, Matrix out,
-                       double omega2) {
+                       double omega2, const ExecSpace &space) {
   Coulomb2cKernel<LP, LQ> k{aux.device(), pairs, boys.data.data(), out, aux.pure()};
   k.omega2 = omega2;
-  Kokkos::parallel_for("kint::coulomb_2c", Range<>(0, pairs.extent(0)), k);
+  Kokkos::parallel_for("kint::coulomb_2c", Range<>(space, 0, pairs.extent(0)), k);
 }
 
 enum class ThreeCAlgo : int { Thread = 0, Team = 1 };
@@ -93,9 +93,9 @@ void launch_coulomb_3c(const Basis &ao, const Basis &aux, PairList pairs,
     if constexpr (coulomb_3c_compiled(ThreeCAlgo::Thread, LC, LA, LB)) {
       if (algo == ThreeCAlgo::Thread) {
         using Kern = Coulomb3cKernel<LA, LB, LC>;
-        Kern k{ao.device(), aux.device(), pairs,     aux_shells, boys.data.data(), out.full,
-               out.packed,  offsets,      ao.pure(), aux.pure(), out.col0};
-        k.omega2 = out.omega2;
+        Kern k{ao.device(), aux.device(), pairs,        aux_shells, boys.data.data(),
+               out.full,    out.packed,   offsets,      ao.pure(),  aux.pure(),
+               out.col0,    out.omega2,   out.prim_off, out.prim_data};
         const int64_t n = nitem * (Kern::SPLIT ? nbf_shell(LC, aux.pure()) : 1);
         Kokkos::parallel_for("kint::coulomb_3c", Range<Kokkos::IndexType<int64_t>>(0, n), k);
       }
@@ -103,9 +103,9 @@ void launch_coulomb_3c(const Basis &ao, const Basis &aux, PairList pairs,
     if constexpr (coulomb_3c_compiled(ThreeCAlgo::Team, LC, LA, LB)) {
       if (algo == ThreeCAlgo::Team && nitem > 0) {
         using Kern = Coulomb3cTeamKernel<LA, LB, LC>;
-        Kern k{ao.device(), aux.device(), pairs,     aux_shells, boys.data.data(), out.full,
-               out.packed,  offsets,      ao.pure(), aux.pure(), out.col0};
-        k.omega2 = out.omega2;
+        Kern k{ao.device(), aux.device(), pairs,        aux_shells, boys.data.data(),
+               out.full,    out.packed,   offsets,      ao.pure(),  aux.pure(),
+               out.col0,    out.omega2,   out.prim_off, out.prim_data};
         const int team = !device_build ? 1 : Kern::TEAM;
         Kokkos::parallel_for("kint::coulomb_3c_team",
                              Teams<Kern::TEAM>(int(nitem), team)
@@ -128,7 +128,7 @@ void launch_coulomb_3c(const Basis &ao, const Basis &aux, PairList pairs,
 
 #define KINT_INSTANTIATE_COULOMB_2C(LP, LQ)                                                        \
   template void launch_coulomb_2c<LP, LQ>(const Basis &, PairList, const BoysTable &, Matrix,      \
-                                          double);
+                                          double, const ExecSpace &);
 #define KINT_INSTANTIATE_COULOMB_3C(LC, LA, LB)                                                    \
   template void launch_coulomb_3c<LC, LA, LB>(const Basis &, const Basis &, PairList,              \
                                               Kokkos::View<const int64_t *, MemSpace>,             \

@@ -21,7 +21,8 @@ inline void aux_step(vd *Wc, const vd *Rd, vd w, const HermiteE1C<LC, vd> *e, bo
   for (int k = 0; k < NKC; ++k) {
     const auto c = cart_powers(LC, k);
     reg_blocks_ct<NH, RB>([&](auto h0c, auto bs) {
-      constexpr int HB = decltype(bs)::value, h0 = decltype(h0c)::value;
+      constexpr int HB = decltype(bs)::value;
+      const int h0 = int(h0c);
       vd rr[HB];
 #pragma GCC unroll 20
       for (int j = 0; j < HB; ++j)
@@ -133,13 +134,17 @@ inline int aux_lanes(const Basis::Device &aux, const Chunks &chunks, int ch, boo
         c.set(l, aux.coefficient(aux.first_prim(sc[l]) + k));
       }
     gk[k] = g;
+    const vd invg = 1.0 / g;
     if (aux_pure) {
       vd s(1.0);
-      for (int i = 0; i < LC; ++i)
-        s = s / (g + g);
+      if constexpr (LC > 0) {
+        const vd inv2g = 0.5 * invg;
+        for (int i = 0; i < LC; ++i)
+          s = s * inv2g;
+      }
       c = (LC & 1) ? -(c * s) : c * s;
     }
-    ck[k] = c / g;
+    ck[k] = c * invg;
   }
   return maxprim;
 }
@@ -192,18 +197,21 @@ template <int LA, int LB, int LC> struct Coulomb3cSimdKernel {
       for (int pb = pb0; pb < pb0 + bs.nprim(sb); ++pb) {
         const double a = bs.exponent(pa), b = bs.exponent(pb);
         const double p = a + b, ip_ = 1.0 / p;
-        const double Kab = bs.coefficient(pa) * bs.coefficient(pb) * std::exp(-a * b * ip_ * AB2);
+        const double mu = a * b * ip_ * AB2;
+        if (mu > 42.0)
+          continue;
+        const double Kab = bs.coefficient(pa) * bs.coefficient(pb) * std::exp(-mu);
         double P[3];
         HermiteE1D<LAB, 0, double> E[3];
         for (int d = 0; d < 3; ++d) {
           P[d] = (a * A[d] + b * B[d]) * ip_;
           E[d].compute(0.5 * ip_, P[d] - A[d], 0.0);
         }
-        const double base = 2.0 * pi * pi * std::sqrt(pi) * Kab * ip_;
+        const double base = two_pi_5_2 * Kab * ip_;
         for (int k = 0; k < maxprim; ++k) {
-          const vd g = gk[k], pg = p + g;
-          const vd alpha = p * g / pg;
-          const vd pref = base * ck[k] / simd::sqrt(pg);
+          const vd g = gk[k], sr = simd::rsqrt(p + g), inv_pg = sr * sr;
+          const vd alpha = p * g * inv_pg;
+          const vd pref = base * ck[k] * sr;
           hermite_coulomb<L, vd>(boys_table, alpha, P[0] - C[0], P[1] - C[1], P[2] - C[2], R,
                                  omega2);
           for (int h = 0; h < nherm(L); ++h)
@@ -226,6 +234,24 @@ template <int LA, int LB, int LC> struct Coulomb3cSimdKernel {
         }
         first = false;
       }
+    if (first) {
+      const int fa = bs.first_bf(sa), fb = bs.first_bf(sb);
+      const int nkf = nbf_shell(LC, aux_pure);
+      const int na = nbf_shell(LA, pure), nb = nbf_shell(LB, pure);
+      for (int f = 0; f < nkf; ++f)
+        for (int l = 0; l < nlane; ++l) {
+          const int c = aux.first_bf(sc[l]) + f;
+          for (int j = 0; j < nb; ++j)
+            for (int i = 0; i < na; ++i)
+              if (packed.data())
+                packed(pair_offset(ip) + i + na * j, c - col0) = 0.0;
+              else {
+                out(fa + i, fb + j, c) = 0.0;
+                out(fb + j, fa + i, c) = 0.0;
+              }
+        }
+      return;
+    }
     if (aux_pure)
       hrr_ct<LA, LB, NKS, NKS, 1, NKS, 1, double>(AB, acc, h2, t0, t1);
     else

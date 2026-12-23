@@ -25,13 +25,12 @@ void add_to_diagonal(Mat A, double s) {
 
 namespace detail {
 // Where each element (l, m) of a dense nbf x nbf matrix is in the packed
-// pair blocks: the shell of each function, and the pair of each shell pair
-// (either order; -1 if screened out).
+// pair blocks: packed row index (-1 if screened out).
 struct PackedIndex {
-  Kokkos::View<int *, MemSpace> bf_shell, pair_of;
-  int nshell{0};
+  Kokkos::View<int64_t *, MemSpace> row_map;
   PackedIndex() = default;
-  PackedIndex(const PairList &pairs, const Basis &bs);
+  PackedIndex(const PairList &pairs, const Kokkos::View<int64_t *, MemSpace> &off,
+              const Basis &bs);
 };
 } // namespace detail
 
@@ -43,8 +42,8 @@ struct DFPlan::Impl {
   PairList pairs;                            // all screened pairs, (s0, s1)
   Kokkos::View<int64_t *, MemSpace> offsets; // packed block offsets
   detail::PackedIndex pidx;                  // dense (l, m) -> packed block
-  // J by split-RI-J; nothing of size npf x naux is kept for it.
-  std::unique_ptr<detail::SplitRIJ> srij;
+  // J by split-RI-J (built lazily only if B is not stored).
+  mutable std::unique_ptr<detail::SplitRIJ> srij;
   // [npf, naux]: the fitted B = A L^-T, built the first time K needs it.
   mutable Mat B;
   Mat L; // Cholesky factor of the aux metric, lower
@@ -54,6 +53,16 @@ struct DFPlan::Impl {
   mutable Timings t;
   // K's storage, settled at the first K: -1 undecided, 0 stored B, 1 direct
   mutable int kmode{-1};
+#if !KINT_DEVICE
+  // Pre-flattened shell-to-pair ownership for host contract_packed
+  struct OwnEntry {
+    int64_t off;
+    int partner_bf, n_partner, self_stride, partner_stride;
+  };
+  mutable std::vector<int> shell_nf;
+  mutable std::vector<std::vector<OwnEntry>> shell_own;
+  mutable Kokkos::View<double *, Kokkos::HostSpace> host_X;
+#endif
   // direct K: aux shell blocks [first function, end) with their shells by l
   struct AuxBlock {
     int p0, p1;
@@ -75,6 +84,21 @@ struct DFPlan::Impl {
   }
   void K_direct(const Matrix &C, Matrix &K) const;
 
+  // Auto: prefer vendor fp64 emulation on weak-fp64 devices when available;
+  // fall back to Ozaki-II otherwise.
+  bool use_ozaki(double kflops) const {
+    if (opts.k_method == DFOptions::KMethod::Ozaki)
+      return true;
+    return opts.k_method == DFOptions::KMethod::Auto && device_fp64_weak &&
+           !linalg::has_fp64_emulation() && kflops > 2e10;
+  }
+  linalg::Precision k_prec() const {
+    if (opts.k_method == DFOptions::KMethod::VendorEmulated ||
+        (opts.k_method == DFOptions::KMethod::Auto && device_fp64_weak &&
+         linalg::has_fp64_emulation()))
+      return linalg::Precision::FP64Emulated;
+    return linalg::Precision::FP64;
+  }
   // Workspace bytes for a K batch of nb aux functions with nocc orbitals.
   size_t k_bytes(int nb, int nocc) const;
 };
@@ -84,7 +108,8 @@ size_t DFPlan::Impl::k_bytes(int nb, int nocc) const {
   const size_t nbf = ao.nbf();
   size_t b = W::bytes_for<double>(nbf * nbf * nb) + W::bytes_for<double>(nbf * nocc * nb);
   if (opts.k_method == DFOptions::KMethod::Ozaki ||
-      (opts.k_method == DFOptions::KMethod::Auto && device_fp64_weak)) {
+      (opts.k_method == DFOptions::KMethod::Auto && device_fp64_weak &&
+       !linalg::has_fp64_emulation())) {
     const int q = opts.k_moduli;
     b += ozaki::operand_bytes(nocc, nbf, q);      // C
     b += ozaki::operand_bytes(nb * nbf, nbf, q);  // T
@@ -149,26 +174,33 @@ void scatter_matrix(const PairList &pairs, const Kokkos::View<int64_t *, MemSpac
       });
 }
 
-PackedIndex::PackedIndex(const PairList &pairs, const Basis &bs) {
-  const int nsh = bs.nshells(), nbf = bs.nbf();
-  nshell = nsh;
-  std::vector<int> fs(nbf), tab(size_t(nsh) * nsh, -1);
-  for (int s = 0; s < nsh; ++s)
-    for (int f = bs.first_bf()[s]; f < bs.first_bf()[s] + nbf_shell(bs.shells()[s].l, bs.pure());
-         ++f)
-      fs[f] = s;
+PackedIndex::PackedIndex(const PairList &pairs, const Kokkos::View<int64_t *, MemSpace> &off,
+                         const Basis &bs) {
+  const int nbf = bs.nbf();
+  const auto &first = bs.first_bf();
+  const auto &sh = bs.shells();
+  const bool pure = bs.pure();
+  std::vector<int64_t> rmap(size_t(nbf) * nbf, -1);
   auto hp = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, pairs);
+  auto ho = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, off);
   for (size_t ip = 0; ip < hp.extent(0); ++ip) {
-    tab[size_t(hp(ip, 0)) * nsh + hp(ip, 1)] = int(ip);
-    tab[size_t(hp(ip, 1)) * nsh + hp(ip, 0)] = int(ip);
+    const int s0 = hp(ip, 0), s1 = hp(ip, 1);
+    const int n0 = nbf_shell(sh[s0].l, pure), n1 = nbf_shell(sh[s1].l, pure);
+    const int f0 = first[s0], f1 = first[s1];
+    const int64_t base = ho(ip);
+    for (int j = 0; j < n1; ++j)
+      for (int i = 0; i < n0; ++i) {
+        const int64_t r = base + i + int64_t(n0) * j;
+        rmap[(f0 + i) + size_t(nbf) * (f1 + j)] = r;
+        rmap[(f1 + j) + size_t(nbf) * (f0 + i)] = r;
+      }
   }
-  auto up = [](const std::vector<int> &v, const char *label) {
-    Kokkos::View<int *, MemSpace> d(label, v.size());
-    Kokkos::deep_copy(d, Kokkos::View<const int *, Kokkos::HostSpace>(v.data(), v.size()));
-    return d;
-  };
-  bf_shell = up(fs, "kint::df::bf_shell");
-  pair_of = up(tab, "kint::df::pair_of");
+  row_map = Kokkos::View<int64_t *, MemSpace>(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::df::row_map"), rmap.size());
+  Kokkos::deep_copy(
+      row_map,
+      Kokkos::View<const int64_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+          rmap.data(), rmap.size()));
 }
 
 namespace {
@@ -176,12 +208,9 @@ namespace {
 // before m (q_inner) or m before q: get(packed row, q) where (l, m) is in a
 // screened pair's block, zero elsewhere. A thread per element of T, in order.
 template <typename Get>
-void unpack(const PairList &pairs, const Kokkos::View<int64_t *, MemSpace> &off,
-            const PackedIndex &px, const Basis::Device &bs, bool pure, int nbf, int n, bool q_inner,
-            const char *label, Get get, UView<double> T) {
-  const auto fs = px.bf_shell;
-  const auto tab = px.pair_of;
-  const int nsh = px.nshell;
+void unpack(const PackedIndex &px, int nbf, int n, bool q_inner, const char *label, Get get,
+            UView<double> T) {
+  const auto rmap = px.row_map;
   Kokkos::parallel_for(
       label, Range<Kokkos::IndexType<int64_t>>(0, int64_t(nbf) * nbf * n),
       KOKKOS_LAMBDA(int64_t idx) {
@@ -189,38 +218,64 @@ void unpack(const PairList &pairs, const Kokkos::View<int64_t *, MemSpace> &off,
         const int64_t rest = idx / nbf;
         const int q = q_inner ? int(rest % n) : int(rest / nbf);
         const int m = q_inner ? int(rest / n) : int(rest % nbf);
-        const int sl = fs(l), sm = fs(m), ip = tab(int64_t(sl) * nsh + sm);
-        double v = 0.0;
-        if (ip >= 0) {
-          const int s0 = pairs(ip, 0), n0 = nbf_shell(bs.l(s0), pure);
-          const int dl = l - bs.first_bf(sl), dm = m - bs.first_bf(sm);
-          v = s0 == sl ? get(off(ip) + dl + n0 * dm, q) : get(off(ip) + dm + n0 * dl, q);
-        }
-        T(idx) = v;
+        const int64_t r = rmap(l + int64_t(nbf) * m);
+        T(idx) = r >= 0 ? get(r, q) : 0.0;
       });
 }
 } // namespace
 
 // T[l + nbf (q + nb m)] = B_{lm, p0+q} for q < nb, zero elsewhere.
-void unpack_batch(const PairList &pairs, const Kokkos::View<int64_t *, MemSpace> &off,
-                  const PackedIndex &px, const Basis::Device &bs, bool pure, int nbf, const Mat &B,
-                  int p0, int nb, UView<double> T) {
+void unpack_batch(const PackedIndex &px, int nbf, const Mat &B, int p0, int nb, UView<double> T) {
   unpack(
-      pairs, off, px, bs, pure, nbf, nb, true, "kint::df::unpack",
+      px, nbf, nb, true, "kint::df::unpack",
       KOKKOS_LAMBDA(int64_t r, int q) { return B(r, p0 + q); }, T);
 }
 
 // T[l + nbf m + nbf^2 q] = A_{lm, q} for the n columns of A (npf x n),
 // zero elsewhere: one dense symmetric nbf x nbf slice per aux function.
-void unpack_slices(const PairList &pairs, const Kokkos::View<int64_t *, MemSpace> &off,
-                   const PackedIndex &px, const Basis::Device &bs, bool pure, int nbf,
-                   const double *A, int64_t lda, int n, UView<double> T) {
+void unpack_slices(const PackedIndex &px, int nbf, const double *A, int64_t lda, int n,
+                   UView<double> T) {
   unpack(
-      pairs, off, px, bs, pure, nbf, n, false, "kint::df::unpack_slices",
+      px, nbf, n, false, "kint::df::unpack_slices",
       KOKKOS_LAMBDA(int64_t r, int q) { return A[r + lda * q]; }, T);
 }
 
+void set_identity(Mat M);
+
 void right_solve_lt(double *M, int64_t rows, const double *L, int n, linalg::Precision prec) {
+  // On devices with fast emulated fp64 GEMM and slow native fp64 TRSM, invert
+  // the n x n lower-triangular L once (O(n^3/3) small TRSM) and apply
+  // M <- M L^-T right-to-left in large emulated GEMM blocks.
+  if (prec == linalg::Precision::FP64Emulated && linalg::has_fp64_emulation() && rows > n &&
+      n >= 256) {
+    Mat Linv(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::df::Linv"), n, n);
+    set_identity(Linv);
+    linalg::trsm_lower(linalg::Side::Left, linalg::Op::N, n, n, 1.0, L, n, Linv.data(), n);
+    const size_t free_b = linalg::free_bytes();
+    const int nb = int(std::clamp<size_t>(
+        free_b / std::max<size_t>(1, size_t(32) * size_t(rows)), size_t(256), size_t(1024)));
+    Kokkos::View<double *, MemSpace> tmp(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::df::fit_tmp"),
+        size_t(rows) * size_t(std::min(nb, n)));
+    const double *U = Linv.data();
+    // Right-to-left: column block J of M U^T reads only M[:, <= J].
+    for (int j1 = n; j1 > 0;) {
+      const int j0 = std::max(0, j1 - nb);
+      const int nj = j1 - j0;
+      double *Mj = M + size_t(rows) * j0;
+      const size_t elems = size_t(rows) * nj;
+      Kokkos::deep_copy(Kokkos::subview(tmp, std::make_pair(size_t(0), elems)),
+                        Kokkos::View<const double *, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                            Mj, elems));
+      linalg::gemm(linalg::Op::N, linalg::Op::T, int(rows), nj, nj, 1.0, tmp.data(), int(rows),
+                   U + j0 + size_t(n) * j0, n, 0.0, Mj, int(rows), prec);
+      if (j0 > 0)
+        linalg::gemm(linalg::Op::N, linalg::Op::T, int(rows), nj, j0, 1.0, M, int(rows), U + j0, n,
+                     1.0, Mj, int(rows), prec);
+      j1 = j0;
+    }
+    return;
+  }
   constexpr int nb = 256;
   for (int j0 = 0; j0 < n; j0 += nb) {
     const int nj = std::min(nb, n - j0);
@@ -287,14 +342,13 @@ DFPlan::DFPlan(const Basis &ao, const Basis &aux, DFOptions opts)
       Kokkos::deep_copy(Kokkos::subview(im.offsets, std::make_pair(k, k + m)), im.cp.offsets[c]);
       k += m;
     }
-    im.pidx = detail::PackedIndex(im.pairs, ao);
+    im.pidx = detail::PackedIndex(im.pairs, im.offsets, ao);
   }
   ExecSpace().fence();
   im.t.metric = timer.seconds();
 
   im.ws = Workspace(3 * Workspace::bytes_for<double>(im.cp.npf) +
                     2 * Workspace::bytes_for<double>(naux) + 4096);
-  im.srij = std::make_unique<detail::SplitRIJ>(ao, aux, im.cp);
 
   timer.reset();
   // A metric that is numerically singular (Cartesian aux bases with high l
@@ -430,7 +484,7 @@ void DFPlan::Impl::K_direct(const Matrix &C, Matrix &K) const {
   for (int i0 = 0; i0 < nocc; i0 += nw) {
     const int ni = std::min(nw, nocc - i0);
     const int64_t R = int64_t(nbf) * ni;
-    // W[m + nbf i + R P] = sum_l (lm|P) C_l,i0+i
+    // W[i + ni m + R P] = sum_l C[l, i0+i] (lm|P)
     for (const auto &blk : blocks) {
       const int n = blk.p1 - blk.p0;
       Mat Ab(A.data(), npf, n);
@@ -440,16 +494,31 @@ void DFPlan::Impl::K_direct(const Matrix &C, Matrix &K) const {
         detail::coulomb_3c(lc, ao, aux, cp, blk.by_l[lc], boys,
                            {{}, Ab, blk.p0, opts.omega * opts.omega});
       }
-      detail::unpack_slices(pairs, offsets, pidx, ao.device(), ao.pure(), nbf, A.data(), npf, n, T);
-      for (int q = 0; q < n; ++q)
-        linalg::gemm(linalg::Op::N, linalg::Op::N, nbf, ni, nbf, 1.0,
-                     T.data() + size_t(nbf) * nbf * q, nbf, C.data() + size_t(C.stride(1)) * i0,
-                     int(C.stride(1)), 0.0, W.data() + size_t(R) * (blk.p0 + q), nbf, prec);
+      detail::unpack_slices(pidx, nbf, A.data(), npf, n, T);
+      // T[l + nbf (m + nbf q)] is symmetric in (l, m): one GEMM for the whole block.
+      linalg::gemm(linalg::Op::T, linalg::Op::N, ni, n * nbf, nbf, 1.0,
+                   C.data() + size_t(C.stride(1)) * i0, int(C.stride(1)), T.data(), nbf, 0.0,
+                   W.data() + size_t(R) * blk.p0, ni, prec);
     }
     detail::right_solve_lt(W.data(), R, L.data(), naux, prec);
-    // K += W W^T over (i, P): W is nbf x (ni naux) with leading dimension nbf
-    linalg::gemm(linalg::Op::N, linalg::Op::T, nbf, nbf, ni * naux, 1.0, W.data(), nbf, W.data(),
-                 nbf, i0 == 0 ? 0.0 : 1.0, K.data(), nbf, prec);
+    // K += sum_{i, P} W[i, m, P] W[i, n, P]: transpose chunks of W into T
+    // as Xt[i + ni q + (ni np) m] and accumulate Xt^T Xt.
+    const int pchunk = std::max(1, int((size_t(nbf) * nbf * nmax) / (size_t(nbf) * ni)));
+    for (int p0 = 0; p0 < naux; p0 += pchunk) {
+      const int np = std::min(pchunk, naux - p0);
+      const int64_t kn = int64_t(ni) * np;
+      const double *Wp = W.data() + size_t(R) * p0;
+      double *Tp = T.data();
+      Kokkos::parallel_for(
+          "kint::df::transpose_W", Range<>(0, int64_t(nbf) * kn), KOKKOS_LAMBDA(int64_t idx) {
+            const int64_t k = idx % kn, m = idx / kn;
+            const int i = int(k % ni), q = int(k / ni);
+            Tp[idx] = Wp[i + int64_t(ni) * m + R * q];
+          });
+      const double beta = (i0 == 0 && p0 == 0) ? 0.0 : 1.0;
+      linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf, int(kn), 1.0, Tp, int(kn), Tp, int(kn),
+                   beta, K.data(), nbf, prec);
+    }
   }
 }
 
@@ -493,6 +562,8 @@ void DFPlan::J(const Matrix &D, Matrix &J) const {
     }
   } else {
     // J = A V^-1 A^T D with V = L L^T, both contractions with A by split-RI-J
+    if (!im.srij)
+      im.srij = std::make_unique<detail::SplitRIJ>(im.ao, im.aux, im.cp);
     im.srij->forward(Dp, g);
     linalg::trsm_lower(linalg::Side::Left, linalg::Op::N, naux, 1, 1.0, im.L.data(), naux, g.data(),
                        naux);
@@ -512,41 +583,87 @@ bool DFPlan::k_direct() const { return m_impl->kmode == 1; }
 #if !KINT_DEVICE
 namespace {
 
-// x[0..8NB) += sum_k v_k c_k over the partner functions k, the 8NB lanes
-// held in registers.
-template <int NB>
-inline void accumulate(double *x, const double *b, int64_t bstride, int nk, const double *c,
-                       int64_t cstride) {
-  double acc[8 * NB] = {};
-  for (int k = 0; k < nk; ++k) {
-    const double v = b[k * bstride];
-    const double *ck = c + k * cstride;
+// Register-blocked accumulation for NF owner functions across a strip of 32
+// orbitals (4 AVX-512 ZMM registers per owner function): Ct_strip is
+// [nbf][32], loaded once per partner function and reused across all NF owner
+// functions; X is written exactly once at the end.
+template <int NF, typename Entry>
+inline void contract_shell_strip(const Entry *entries, int nent, const double *Bp_q,
+                                 const double *Cts, double *X_base, size_t x_m_stride, int i0,
+                                 int len) {
+  alignas(64) double acc[NF][32] = {};
+  for (int e = 0; e < nent; ++e) {
+    const auto &en = entries[e];
+    const double *b0 = Bp_q + en.off;
+    const double *cp = Cts + size_t(en.partner_bf) * 32;
+    const int np = en.n_partner, ss = en.self_stride, ps = en.partner_stride;
+    for (int k = 0; k < np; ++k) {
+      const double *ck = cp + size_t(k) * 32;
+      const double *bk = b0 + k * ps;
+#pragma GCC unroll 6
+      for (int m = 0; m < NF; ++m) {
+        const double v = bk[m * ss];
 #pragma GCC unroll 32
-    for (int t = 0; t < 8 * NB; ++t)
-      acc[t] += v * ck[t];
+        for (int t = 0; t < 32; ++t)
+          acc[m][t] += v * ck[t];
+      }
+    }
   }
-#pragma GCC unroll 32
-  for (int t = 0; t < 8 * NB; ++t)
-    x[t] += acc[t];
+  for (int m = 0; m < NF; ++m) {
+    double *xm = X_base + size_t(m) * x_m_stride + i0;
+    for (int t = 0; t < len; ++t)
+      xm[t] = acc[m][t];
+  }
 }
 
-inline void accumulate_lanes(double *x, const double *b, int64_t bstride, int nk, const double *c,
-                             int64_t cstride, int op) {
-  int i = 0;
-  for (; i + 32 <= op; i += 32)
-    accumulate<4>(x + i, b, bstride, nk, c + i, cstride);
-  switch (op - i) {
-  case 24:
-    accumulate<3>(x + i, b, bstride, nk, c + i, cstride);
-    break;
-  case 16:
-    accumulate<2>(x + i, b, bstride, nk, c + i, cstride);
-    break;
-  case 8:
-    accumulate<1>(x + i, b, bstride, nk, c + i, cstride);
-    break;
-  default:
-    break;
+template <typename Entry>
+inline void contract_shell_strip_dyn(int nf_s, const Entry *entries, int nent, const double *Bp_q,
+                                     const double *Cts, double *X_base, size_t x_m_stride, int i0,
+                                     int len) {
+  int m0 = 0;
+  for (; m0 + 4 <= nf_s; m0 += 4) {
+    alignas(64) double acc[4][32] = {};
+    for (int e = 0; e < nent; ++e) {
+      const auto &en = entries[e];
+      const double *b0 = Bp_q + en.off + m0 * en.self_stride;
+      const double *cp = Cts + size_t(en.partner_bf) * 32;
+      const int np = en.n_partner, ss = en.self_stride, ps = en.partner_stride;
+      for (int k = 0; k < np; ++k) {
+        const double *ck = cp + size_t(k) * 32;
+        const double *bk = b0 + k * ps;
+#pragma GCC unroll 4
+        for (int m = 0; m < 4; ++m) {
+          const double v = bk[m * ss];
+#pragma GCC unroll 32
+          for (int t = 0; t < 32; ++t)
+            acc[m][t] += v * ck[t];
+        }
+      }
+    }
+    for (int m = 0; m < 4; ++m) {
+      double *xm = X_base + size_t(m0 + m) * x_m_stride + i0;
+      for (int t = 0; t < len; ++t)
+        xm[t] = acc[m][t];
+    }
+  }
+  for (; m0 < nf_s; ++m0) {
+    alignas(64) double acc[32] = {};
+    for (int e = 0; e < nent; ++e) {
+      const auto &en = entries[e];
+      const double *b0 = Bp_q + en.off + m0 * en.self_stride;
+      const double *cp = Cts + size_t(en.partner_bf) * 32;
+      const int np = en.n_partner, ps = en.partner_stride;
+      for (int k = 0; k < np; ++k) {
+        const double *ck = cp + size_t(k) * 32;
+        const double v = b0[k * ps];
+#pragma GCC unroll 32
+        for (int t = 0; t < 32; ++t)
+          acc[t] += v * ck[t];
+      }
+    }
+    double *xm = X_base + size_t(m0) * x_m_stride + i0;
+    for (int t = 0; t < len; ++t)
+      xm[t] = acc[t];
   }
 }
 
@@ -555,51 +672,57 @@ inline void accumulate_lanes(double *x, const double *b, int64_t bstride, int nk
 // X[i + op (q + n m)] = sum_l C[l, i] B[(l, m), p0 + q] over the packed pair
 // blocks, i padded to op (a multiple of 8, the padding zero). One task per
 // AO shell owns that shell's rows m, so no two tasks write the same X.
-static void contract_packed(const Basis &ao, const PairList &pairs,
-                            const Kokkos::View<int64_t *, MemSpace> &offsets, const Mat &B,
+template <typename Entry>
+static void contract_packed(const Basis &ao, const std::vector<int> &nf,
+                            const std::vector<std::vector<Entry>> &own, const Mat &B,
                             const double *C, int ldc, int nocc, int op, int p0, int n, double *X) {
   const int nbf = ao.nbf(), ns = int(ao.nshells());
-  const bool pure = ao.pure();
   const auto &first = ao.first_bf();
-  std::vector<int> nf(ns);
-  for (int s = 0; s < ns; ++s)
-    nf[s] = nbf_shell(ao.shells()[s].l, pure);
-  // pairs by owner shell: (pair, owner side), side 1 the pair's first shell
-  std::vector<std::vector<std::pair<int, int>>> own(ns);
-  const int64_t np = pairs.extent(0);
-  for (int64_t ip = 0; ip < np; ++ip) {
-    own[pairs(ip, 1)].push_back({int(ip), 0});
-    if (pairs(ip, 0) != pairs(ip, 1))
-      own[pairs(ip, 0)].push_back({int(ip), 1});
+  const int nstrips = (op + 31) / 32;
+  // Strip-major C^T: [nstrips][nbf][32], so each 32-orbital strip is dense
+  // (nbf * 256 B) and stays hot in each core's L2 cache.
+  std::vector<double> Ct(size_t(nstrips) * nbf * 32, 0.0);
+  for (int st = 0; st < nstrips; ++st) {
+    const int i0 = st * 32, i1 = std::min(i0 + 32, nocc);
+    double *dst = Ct.data() + size_t(st) * nbf * 32;
+    for (int l = 0; l < nbf; ++l)
+      for (int i = i0; i < i1; ++i)
+        dst[size_t(l) * 32 + (i - i0)] = C[l + size_t(ldc) * i];
   }
-  std::vector<double> Ct(size_t(op) * nbf, 0.0); // C^T, padded
-  for (int l = 0; l < nbf; ++l)
-    for (int i = 0; i < nocc; ++i)
-      Ct[i + size_t(op) * l] = C[l + size_t(ldc) * i];
   const int64_t ldb = B.stride(1);
   const double *Bp = B.data();
+  const size_t x_m_stride = size_t(op) * n;
   Kokkos::parallel_for(
       "kint::df::contract_packed",
       Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace, Kokkos::Schedule<Kokkos::Dynamic>>(0,
                                                                                                 ns),
       [&](int s) {
-        const int fs = first[s];
-        for (int m = fs; m < fs + nf[s]; ++m)
-          std::fill_n(X + size_t(op) * n * m, size_t(op) * n, 0.0);
+        const int fs = first[s], nfs = nf[s];
+        const auto &entries = own[s];
+        const int nent = int(entries.size());
         for (int q = 0; q < n; ++q) {
-          for (const auto &[ip, side] : own[s]) {
-            const int s0 = pairs(ip, 0), s1 = pairs(ip, 1);
-            const int n0 = nf[s0], n1 = nf[s1], f0 = first[s0], f1 = first[s1];
-            {
-              const double *b = Bp + offsets(ip) + ldb * (p0 + q);
-              if (side == 0) // owner functions f1 + j, partners f0 + i
-                for (int j = 0; j < n1; ++j)
-                  accumulate_lanes(X + size_t(op) * (q + size_t(n) * (f1 + j)), b + n0 * j, 1, n0,
-                                   Ct.data() + size_t(op) * f0, op, op);
-              else // owner functions f0 + i, partners f1 + j
-                for (int i = 0; i < n0; ++i)
-                  accumulate_lanes(X + size_t(op) * (q + size_t(n) * (f0 + i)), b + i, n0, n1,
-                                   Ct.data() + size_t(op) * f1, op, op);
+          const double *Bp_q = Bp + ldb * (p0 + q);
+          double *X_base = X + size_t(op) * q + size_t(fs) * x_m_stride;
+          for (int st = 0; st < nstrips; ++st) {
+            const int i0 = st * 32, len = std::min(32, op - i0);
+            const double *Cts = Ct.data() + size_t(st) * nbf * 32;
+            switch (nfs) {
+            case 1:
+              contract_shell_strip<1>(entries.data(), nent, Bp_q, Cts, X_base, x_m_stride, i0, len);
+              break;
+            case 3:
+              contract_shell_strip<3>(entries.data(), nent, Bp_q, Cts, X_base, x_m_stride, i0, len);
+              break;
+            case 5:
+              contract_shell_strip<5>(entries.data(), nent, Bp_q, Cts, X_base, x_m_stride, i0, len);
+              break;
+            case 6:
+              contract_shell_strip<6>(entries.data(), nent, Bp_q, Cts, X_base, x_m_stride, i0, len);
+              break;
+            default:
+              contract_shell_strip_dyn(nfs, entries.data(), nent, Bp_q, Cts, X_base, x_m_stride, i0,
+                                       len);
+              break;
             }
           }
         }
@@ -623,12 +746,8 @@ void DFPlan::K(const Matrix &C, Matrix &K) const {
   im.ensure_k_workspace();
   const int nbf = im.ao.nbf(), naux = im.aux.nbf(), nocc = int(C.extent(1));
   const double kflops = 4.0 * nbf * double(nbf) * naux * nocc;
-  const bool ozk =
-      im.opts.k_method == DFOptions::KMethod::Ozaki ||
-      (im.opts.k_method == DFOptions::KMethod::Auto && device_fp64_weak && kflops > 2e10);
-  const auto prec = im.opts.k_method == DFOptions::KMethod::VendorEmulated
-                        ? linalg::Precision::FP64Emulated
-                        : linalg::Precision::FP64;
+  const bool ozk = im.use_ozaki(kflops);
+  const auto prec = im.k_prec();
   const int q = im.opts.k_moduli;
   int nb = im.opts.k_batch > 0 ? std::min(im.opts.k_batch, naux) : naux;
   while (nb > 1 && im.k_bytes(nb, nocc) > im.kws.available())
@@ -641,16 +760,109 @@ void DFPlan::K(const Matrix &C, Matrix &K) const {
 
 #if !KINT_DEVICE
   if (!ozk) {
-    // host: X straight from the packed blocks, then K = X^T X
+    // When B is moderately dense (>25% of the AO triangle), L3-tiled dense
+    // unpack + BLAS dgemm(C^T T) + symmetric dsyrk(X^T X) runs at full BLAS
+    // AVX-512 throughput (~2-3x faster than scalar-scattered contract_packed).
+    const size_t tri = size_t(nbf) * (nbf + 1) / 2;
+    if (size_t(im.cp.npf) * 4 >= tri) {
+      const size_t per_aux = size_t(8) * (size_t(nbf) * nbf + size_t(nbf) * nocc);
+      const int nt = std::max(1, Kokkos::DefaultHostExecutionSpace::impl_max_hardware_threads());
+      const size_t budget = std::max(size_t(16) << 20, linalg::cache_bytes() / 2);
+      int hnb = int(std::clamp<size_t>(budget / std::max<size_t>(1, per_aux), 1, size_t(nb)));
+      if (hnb >= nt)
+        hnb = (hnb / nt) * nt;
+      else if (nt <= nb && size_t(nt) * per_aux <= linalg::cache_bytes() * 2 / 3)
+        hnb = nt;
+      const size_t tneed = size_t(nbf) * nbf * hnb, xneed = size_t(nocc) * nbf * hnb;
+      if (im.host_X.extent(0) < tneed + xneed)
+        im.host_X = Kokkos::View<double *, Kokkos::HostSpace>(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::df::host_TX"), tneed + xneed);
+      double *Tp = im.host_X.data();
+      double *Xp = Tp + tneed;
+      const int64_t ldb = im.B.stride(1), np = im.pairs.extent(0);
+      const double *Bp = im.B.data();
+      const auto &first = im.ao.first_bf();
+      if (im.shell_nf.empty()) {
+        const int ns = int(im.ao.nshells());
+        const bool pure = im.ao.pure();
+        im.shell_nf.resize(ns);
+        for (int s = 0; s < ns; ++s)
+          im.shell_nf[s] = nbf_shell(im.ao.shells()[s].l, pure);
+      }
+      for (int p0 = 0; p0 < naux; p0 += hnb) {
+        const int n = std::min(hnb, naux - p0);
+        // Sequential streaming read of each aux column of B -> T[l + nbf (q + n m)]
+        Kokkos::parallel_for(
+            "kint::df::host_unpack", Range<>(0, n), [&](int q) {
+              const double *bq = Bp + ldb * (p0 + q);
+              for (int m = 0; m < nbf; ++m)
+                std::fill_n(Tp + size_t(nbf) * (q + size_t(n) * m), nbf, 0.0);
+              for (int64_t ip = 0; ip < np; ++ip) {
+                const int s0 = im.pairs(ip, 0), s1 = im.pairs(ip, 1);
+                const int n0 = im.shell_nf[s0], n1 = im.shell_nf[s1];
+                const int f0 = first[s0], f1 = first[s1];
+                const double *b = bq + im.offsets(ip);
+                for (int j = 0; j < n1; ++j) {
+                  double *dst = Tp + size_t(nbf) * (q + size_t(n) * (f1 + j)) + f0;
+                  for (int i = 0; i < n0; ++i)
+                    dst[i] = b[i + n0 * j];
+                }
+                if (s0 != s1) {
+                  for (int i = 0; i < n0; ++i) {
+                    double *dst = Tp + size_t(nbf) * (q + size_t(n) * (f0 + i)) + f1;
+                    for (int j = 0; j < n1; ++j)
+                      dst[j] = b[i + n0 * j];
+                  }
+                }
+              }
+            });
+        linalg::gemm(linalg::Op::T, linalg::Op::N, nocc, n * nbf, nbf, 1.0, C.data(),
+                     int(C.stride(1)), Tp, nbf, 0.0, Xp, nocc, prec);
+        linalg::syrk_lower(linalg::Op::T, nbf, nocc * n, 1.0, Xp, nocc * n, p0 == 0 ? 0.0 : 1.0,
+                           K.data(), nbf);
+      }
+      for (int j = 0; j < nbf; ++j)
+        for (int i = j + 1; i < nbf; ++i)
+          K(j, i) = K(i, j);
+      return;
+    }
+    // Sparse regime: X straight from the packed blocks, then K = X^T X via DSYRK
+    if (im.shell_own.empty()) {
+      const int ns = int(im.ao.nshells());
+      const bool pure = im.ao.pure();
+      const auto &first = im.ao.first_bf();
+      im.shell_nf.resize(ns);
+      for (int s = 0; s < ns; ++s)
+        im.shell_nf[s] = nbf_shell(im.ao.shells()[s].l, pure);
+      im.shell_own.resize(ns);
+      const int64_t np = im.pairs.extent(0);
+      for (int64_t ip = 0; ip < np; ++ip) {
+        const int s0 = im.pairs(ip, 0), s1 = im.pairs(ip, 1);
+        const int n0 = im.shell_nf[s0], n1 = im.shell_nf[s1];
+        const int64_t off = im.offsets(ip);
+        // side 0: owner s1 (stride n0), partner s0 (stride 1)
+        im.shell_own[s1].push_back({off, first[s0], n0, n0, 1});
+        // side 1: owner s0 (stride 1), partner s1 (stride n0)
+        if (s0 != s1)
+          im.shell_own[s0].push_back({off, first[s1], n1, 1, n0});
+      }
+    }
     const int op = (nocc + 7) / 8 * 8;
-    std::vector<double> X(size_t(op) * nb * nbf);
+    const size_t xneed = size_t(op) * nb * nbf;
+    if (im.host_X.extent(0) < xneed)
+      im.host_X = Kokkos::View<double *, Kokkos::HostSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::df::host_X"), xneed);
     for (int p0 = 0; p0 < naux; p0 += nb) {
       const int n = std::min(nb, naux - p0);
-      contract_packed(im.ao, im.pairs, im.offsets, im.B, C.data(), int(C.stride(1)), nocc, op, p0,
-                      n, X.data());
-      linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf, op * n, 1.0, X.data(), op * n, X.data(),
-                   op * n, p0 == 0 ? 0.0 : 1.0, K.data(), nbf, prec);
+      contract_packed(im.ao, im.shell_nf, im.shell_own, im.B, C.data(), int(C.stride(1)), nocc, op,
+                      p0, n, im.host_X.data());
+      linalg::syrk_lower(linalg::Op::T, nbf, op * n, 1.0, im.host_X.data(), op * n,
+                         p0 == 0 ? 0.0 : 1.0, K.data(), nbf);
     }
+    // Mirror lower triangle into upper triangle.
+    for (int j = 0; j < nbf; ++j)
+      for (int i = j + 1; i < nbf; ++i)
+        K(j, i) = K(i, j);
     return;
   }
 #endif
@@ -669,21 +881,27 @@ void DFPlan::K(const Matrix &C, Matrix &K) const {
     if (ozk) {
       // T[l + nbf (q + n m)], X[i, q, m] = sum_l C[l, i] T[l, q, m], K += X^T X
       // with the operand prepared once for both sides
-      detail::unpack_batch(im.pairs, im.offsets, im.pidx, im.ao.device(), im.ao.pure(), nbf, im.B,
-                           p0, n, T);
+      detail::unpack_batch(im.pidx, nbf, im.B, p0, n, T);
       auto Top = ozaki::prepare_right(linalg::Op::N, nbf, n * nbf, T.data(), nbf, q, bits1, &ws);
       ozaki::gemm(Cop, Top, 1.0, 0.0, X.data(), nocc, &ws);
       const int bits2 = ozaki::bits_for(q, nocc * n);
       auto Xop =
           ozaki::prepare_left(linalg::Op::T, nbf, nocc * n, X.data(), nocc * n, q, bits2, &ws);
       ozaki::gemm(Xop, Xop, 1.0, beta, K.data(), nbf, &ws);
+    } else if (prec == linalg::Precision::FP64Emulated && linalg::has_fp64_emulation()) {
+      // On cuBLAS fixed-point emulation, C^T T (TN, small M) and X^T X (TN)
+      // match the high-throughput GEMM shapes benchmarked in gemm_bench.
+      detail::unpack_batch(im.pidx, nbf, im.B, p0, n, T);
+      linalg::gemm(linalg::Op::T, linalg::Op::N, nocc, n * nbf, nbf, 1.0, C.data(),
+                   int(C.stride(1)), T.data(), nbf, 0.0, X.data(), nocc, prec);
+      linalg::gemm(linalg::Op::T, linalg::Op::N, nbf, nbf, nocc * n, 1.0, X.data(), nocc * n,
+                   X.data(), nocc * n, beta, K.data(), nbf, prec);
     } else {
       // T[l + nbf (m + nbf q)], a slice per aux function; then
       // X'[m + nbf (q + n i)] = sum_l T[l, m, q] C[l, i] and K += X' X'^T, the
       // second product NT (as TN, X^T X runs at half the rate on rocBLAS)
-      detail::unpack_slices(im.pairs, im.offsets, im.pidx, im.ao.device(), im.ao.pure(), nbf,
-                            im.B.data() + size_t(im.B.stride(1)) * p0, int64_t(im.B.stride(1)), n,
-                            T);
+      detail::unpack_slices(im.pidx, nbf, im.B.data() + size_t(im.B.stride(1)) * p0,
+                            int64_t(im.B.stride(1)), n, T);
       linalg::gemm(linalg::Op::T, linalg::Op::N, n * nbf, nocc, nbf, 1.0, T.data(), nbf, C.data(),
                    int(C.stride(1)), 0.0, X.data(), n * nbf, prec);
       linalg::gemm(linalg::Op::N, linalg::Op::T, nbf, nbf, n * nocc, 1.0, X.data(), nbf, X.data(),
