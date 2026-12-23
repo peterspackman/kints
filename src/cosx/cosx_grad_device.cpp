@@ -137,18 +137,23 @@ Matrix COSXPlan::gradient(const std::vector<Matrix> &Ds, double threshold, doubl
     }
   };
 
-  // fp64-accurate products: Ozaki-scheme where native fp64 is slow and the
-  // product is large, from one workspace sized for the largest
-  // (points x basis by basis x basis, or basis x points by points x basis)
+  // fp64-accurate products: vendor fp64 emulation when available on weak-fp64
+  // devices, else Ozaki-II for large products.
+  const bool use_vendor_emul = device_fp64_weak && linalg::has_fp64_emulation();
+  const bool use_ozaki = device_fp64_weak && !use_vendor_emul;
   const size_t obytes =
-      std::max({ozaki::operand_bytes(cp, nbf, 16), ozaki::operand_bytes(nbf, cp, 16),
-                ozaki::operand_bytes(nbf, nbf, 16)});
-  Workspace ows(device_fp64_weak ? 2 * obytes + std::max(ozaki::gemm_bytes(cp, nbf, 16),
-                                                         ozaki::gemm_bytes(nbf, nbf, 16))
-                                 : 0);
+      use_ozaki ? std::max({ozaki::operand_bytes(cp, nbf, 16), ozaki::operand_bytes(nbf, cp, 16),
+                            ozaki::operand_bytes(nbf, nbf, 16)})
+                : 0;
+  Workspace ows(use_ozaki ? 2 * obytes + std::max(ozaki::gemm_bytes(cp, nbf, 16),
+                                                  ozaki::gemm_bytes(nbf, nbf, 16))
+                          : 0);
   auto mm = [&](Op ta, Op tb, int m, int n, int k, double alpha, const double *A, int lda,
                 const double *B, int ldb, double beta, double *C, int ldc) {
-    if (device_fp64_weak && 2.0 * m * double(n) * k > 1e9)
+    if (use_vendor_emul)
+      linalg::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc,
+                   linalg::Precision::FP64Emulated);
+    else if (use_ozaki && 2.0 * m * double(n) * k > 1e9)
       ozaki::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc, 16, &ows);
     else
       linalg::gemm(ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);

@@ -14,7 +14,7 @@ namespace kint::detail {
 template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct CosxEspKernel {
   static constexpr int NCA = ncart(LA), NCB = ncart(LB), L = LA + LB;
   static constexpr int NFA = PURE ? 2 * LA + 1 : NCA, NFB = PURE ? 2 * LB + 1 : NCB;
-  static constexpr int TILE = 1024;
+  static constexpr int TILE = 512;
   CosxClassData cd;
   CosxGridData gd;
   const int *first_bf;
@@ -26,7 +26,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
   const int *sel;    // the selected bin (K builds), else null
   const T *F;        // chunk, point-fastest, ld
   T *G;              // accumulated in the working precision
-  int nshell, b0, g0, ld, nseg;
+  int nbf, nshell, b0, g0, ld, nseg;
   size_t slab; // G slab stride: segment s of a batch writes G + s * slab
   double thr;
   double omega2; // the operator: erf(omega r) / r for omega2 = omega^2 > 0, else 1/r
@@ -77,23 +77,16 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
   // from gi ND on
   KINT_FN void operator()(const Team &team) const {
     const int gi = team.league_rank() % ngroup, r = team.league_rank() / ngroup;
-    if (gi == 0) {
-      run(team, r);
-    } else {
-      CosxEspKernel k = *this;
-      k.F = F + size_t(gi) * ND * fstride;
-      k.G = G + size_t(gi) * ND * gstride;
-      k.count_work = false;
-      k.run(team, r);
-    }
+    run(team, r, F + size_t(gi) * ND * fstride, G + size_t(gi) * ND * gstride,
+        gi == 0 && count_work);
   }
 
-  KINT_FN void run(const Team &team, const int r) const {
+  KINT_FN void run(const Team &team, const int r, const T *Fp, T *Gp, bool do_count) const {
     constexpr int NA = RYS ? NCA : NFA;
     const int seg = r % nseg;
     const int b = order[b0 + r / nseg], bl = b - b0;
     const int s0 = gd.bo[b], np = gd.bo[b + 1] - s0;
-    T *Gs = G + seg * slab;
+    T *Gs = Gp + seg * slab;
     const double *sd = gd.sphere + 5 * size_t(b);
     const float sph[4] = {float(sd[0]), float(sd[1]), float(sd[2]), float(sd[3])};
     const float cutoff = float(product ? thr : thr * Kokkos::sqrt(sd[4]));
@@ -139,11 +132,11 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
               for (int d = 0; d < ND; ++d)
 #pragma unroll
                 for (int i = 0; i < NFA; ++i) {
-                  Fa[d][i] = F[d * fstride + fp * g + ldf * size_t(e.fa + i)];
+                  Fa[d][i] = Fp[d * fstride + fp * g + ldf * size_t(e.fa + i)];
                   Ga[d][i] = T(0);
                 }
             }
-            point_nd(Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl, Fa, Ga);
+            point_nd(Fp, Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl, Fa, Ga);
           }
           flush_nd(Gs, cur, g, Ga);
           return;
@@ -159,28 +152,28 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
               T f[NFA];
 #pragma unroll
               for (int i = 0; i < NFA; ++i)
-                f[i] = F[fp * g + ldf * size_t(e.fa + i)];
+                f[i] = Fp[fp * g + ldf * size_t(e.fa + i)];
               from_shell_functions<LA>(
                   PURE, [&](int i) { return f[i]; }, [&](int c, T v) { Fa[c] = v; });
             } else {
 #pragma unroll
               for (int i = 0; i < NFA; ++i)
-                Fa[i] = F[fp * g + ldf * size_t(e.fa + i)];
+                Fa[i] = Fp[fp * g + ldf * size_t(e.fa + i)];
             }
 #pragma unroll
             for (int i = 0; i < NA; ++i)
               Ga[i] = T(0);
           }
           if constexpr (RYS)
-            point_rys(Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl, Fa, Ga);
+            point_rys(Fp, Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl, Fa, Ga);
           else
-            point(Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl, Fa, Ga);
+            point(Fp, Gs, e.fa, e.fb, e.k0, e.k1, g, C, Cl, Fa, Ga);
         }
         flush(Gs, cur, g, Ga);
       });
       team.team_barrier();
     }
-    if (count_work && work)
+    if (do_count && work)
       Kokkos::single(Kokkos::PerTeam(team), [&]() { work[size_t(b) * nslab + seg] = count; });
   }
 
@@ -200,16 +193,16 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
 
   // point() by Rys quadrature, on the Cartesian components of the first
   // shell's F (Fa) and G (Ga).
-  KOKKOS_FORCEINLINE_FUNCTION void point_rys(T *G, int fa, int fb, int k0, int k1, int g,
-                                             const T *C, const T *Cl, const T *Fa, T *Ga) const {
-    constexpr int NR = L / 2 + 1;
+  KOKKOS_FORCEINLINE_FUNCTION void point_rys(const T *Fp, T *G, int fa, int fb, int k0, int k1,
+                                             int g, const T *C, const T *Cl, const T *Fa,
+                                             T *Ga) const {
     T Fb[NCB], Gb[NCB], Gold[NFB];
     const bool off = fa != fb;
     {
       T f[NFB];
 #pragma unroll
       for (int j = 0; j < NFB; ++j) {
-        f[j] = F[fp * g + ldf * size_t(fb + j)];
+        f[j] = Fp[fp * g + ldf * size_t(fb + j)];
         Gold[j] = off ? G[g + ld * size_t(fb + j)] : T(0);
       }
       from_shell_functions<LB>(PURE, [&](int j) { return f[j]; }, [&](int c, T v) { Fb[c] = v; });
@@ -293,8 +286,8 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
 
   // The pair's block at point g applied to ND F columns (OS and MD classes),
   // the first shell's F and G in registers as in point().
-  KOKKOS_FORCEINLINE_FUNCTION void point_nd(T *G, int fa, int fb, int k0, int k1, int g,
-                                            const T *C, const T *Cl, const T (*Fa)[NFA],
+  KOKKOS_FORCEINLINE_FUNCTION void point_nd(const T *Fp, T *G, int fa, int fb, int k0, int k1,
+                                            int g, const T *C, const T *Cl, const T (*Fa)[NFA],
                                             T (*Ga)[NFA]) const {
     if constexpr (!RYS) {
       T acc[NCA * NCB] = {};
@@ -320,7 +313,7 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
         T Fb[NFB];
 #pragma unroll
         for (int j = 0; j < NFB; ++j)
-          Fb[j] = F[d * fstride + gf + ldf * size_t(fb + j)];
+          Fb[j] = Fp[d * fstride + gf + ldf * size_t(fb + j)];
 #pragma unroll
         for (int i = 0; i < NFA; ++i)
 #pragma unroll
@@ -341,15 +334,15 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
     }
   }
 
-  KOKKOS_FORCEINLINE_FUNCTION void point(T *G, int fa, int fb, int k0, int k1, int g, const T *C,
-                                         const T *Cl, const T *Fa, T *Ga) const {
+  KOKKOS_FORCEINLINE_FUNCTION void point(const T *Fp, T *G, int fa, int fb, int k0, int k1, int g,
+                                         const T *C, const T *Cl, const T *Fa, T *Ga) const {
     // F and G of the second shell are loaded first: their latency overlaps
     // the primitive loop instead of following it
     T Fb[NFB], Gb[NFB], Gold[NFB];
     const bool off = fa != fb;
 #pragma unroll
     for (int j = 0; j < NFB; ++j) {
-      Fb[j] = F[fp * g + ldf * size_t(fb + j)];
+      Fb[j] = Fp[fp * g + ldf * size_t(fb + j)];
       Gold[j] = off ? G[g + ld * size_t(fb + j)] : T(0);
       Gb[j] = T(0);
     }
@@ -363,17 +356,34 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
     // Cartesian block -> shell functions on both sides, contracted with F.
     T tmp[NCA][NFB];
 #pragma unroll
-    for (int ia = 0; ia < NCA; ++ia)
-      to_shell_functions<LB>(
-          PURE, [&](int k) { return acc[ia * NCB + k]; }, [&](int j, T v) { tmp[ia][j] = v; });
+    for (int ia = 0; ia < NCA; ++ia) {
+      if constexpr (PURE) {
+        generated::SphTransform<LB>::apply(
+            [&](int k) { return acc[ia * NCB + k]; }, [&](int j, T v) { tmp[ia][j] = v; });
+      } else {
 #pragma unroll
-    for (int j = 0; j < NFB; ++j)
-      to_shell_functions<LA>(
-          PURE, [&](int k) { return tmp[k][j]; },
-          [&](int i, T v) {
-            Ga[i] += v * Fb[j];
-            Gb[j] += v * Fa[i];
-          });
+        for (int k = 0; k < NCB; ++k)
+          tmp[ia][k] = acc[ia * NCB + k];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < NFB; ++j) {
+      if constexpr (PURE) {
+        generated::SphTransform<LA>::apply(
+            [&](int k) { return tmp[k][j]; },
+            [&](int i, T v) {
+              Ga[i] += v * Fb[j];
+              Gb[j] += v * Fa[i];
+            });
+      } else {
+#pragma unroll
+        for (int i = 0; i < NCA; ++i) {
+          const T v = tmp[i][j];
+          Ga[i] += v * Fb[j];
+          Gb[j] += v * Fa[i];
+        }
+      }
+    }
     if (off) {
 #pragma unroll
       for (int j = 0; j < NFB; ++j)

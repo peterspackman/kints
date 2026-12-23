@@ -72,7 +72,7 @@ struct CosxEspLaunch {
   const int *sel;
   const void *F; // float or double, per the instantiation
   void *G;       // T, per the instantiation
-  int nshell, b0, nb, g0, ld, nslab, max_batch;
+  int nbf, nshell, b0, nb, g0, ld, nslab, max_batch;
   size_t slab;
   double thr;
   bool pure;
@@ -119,15 +119,22 @@ KOKKOS_INLINE_FUNCTION float cosx_item_bound(const float *f, const float *sph, f
                                              bool diag) {
   const float dx = f[4] - sph[0], dy = f[5] - sph[1], dz = f[6] - sph[2];
   // 1e-4 bohr covers the float rounding of the centres and the distance
-  const float d =
-      Kokkos::fmax(0.0f, Kokkos::sqrt(dx * dx + dy * dy + dz * dz) - sph[3] - f[3] - 1e-4f);
-  // F_0(x) = sqrt(pi / x) erf(sqrt x) / 2, at most 1
-  auto f0 = [](float x) {
-    return x < 1e-6f ? 1.0f
-                     : Kokkos::fmin(1.0f, 0.886226925f * Kokkos::erf(Kokkos::sqrt(x)) /
-                                              Kokkos::sqrt(x) * 1.00001f);
-  };
-  const float v = Kokkos::fmin(f[1] * f0(f[2] * d * d), f[7] * f0(f[8] * d * d));
+  const float r2 = dx * dx + dy * dy + dz * dz;
+  const float pad = sph[3] + f[3] + 1e-4f;
+  float v;
+  if (r2 <= pad * pad) {
+    v = Kokkos::fmin(f[1], f[7]);
+  } else {
+    const float d = Kokkos::sqrt(r2) - pad;
+    const float d2 = d * d;
+    // F_0(x) = sqrt(pi / 4x) erf(sqrt x) <= min(1, 0.886227 / sqrt(x)),
+    // rigorous for all x >= 0 (erf <= 1) and within 1% for x >= 3, avoiding
+    // erf() and division on every (pair, batch) screening check.
+    auto f0 = [](float x) {
+      return x <= 0.7854f ? 1.0f : Kokkos::fmin(1.0f, 0.88632f * fast_rsqrt(x));
+    };
+    v = Kokkos::fmin(f[1] * f0(f[2] * d2), f[7] * f0(f[8] * d2));
+  }
   return v * (diag ? nFa : nFa + nFb);
 }
 

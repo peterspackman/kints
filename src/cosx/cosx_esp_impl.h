@@ -29,6 +29,7 @@ void run_cosx_esp_nd(const CosxEspLaunch &a, int ngroup) {
   k.sel = a.sel;
   k.F = static_cast<const T *>(a.F);
   k.G = static_cast<T *>(a.G);
+  k.nbf = a.nbf;
   k.nshell = a.nshell;
   k.b0 = a.b0;
   k.g0 = a.g0;
@@ -50,12 +51,39 @@ void run_cosx_esp_nd(const CosxEspLaunch &a, int ngroup) {
 #if !KINT_DEVICE
   if constexpr (ND == 1)
     if (host_simd() && ngroup == 1) {
-      CosxEspSimdKernel<LA, LB, T, PURE, ALGO> ks{k, a.boys_f64, a.rys_f64};
+      CosxEspSimdKernel<LA, LB, T, PURE, ALGO> ks{k};
       Kokkos::parallel_for("kint::cosx::esp_simd",
                            Range<Kokkos::Schedule<Kokkos::Dynamic>>(0, a.nb * k.nseg), ks);
       return;
     }
 #endif
+  // Cap registers on low-L fp32 CUDA kernels to double SM occupancy (from 33%
+  // to 67% on Ada/Ampere) while keeping shared memory (TILE=512 -> 8 KB) well
+  // under 48 KB/SM.
+#if defined(KOKKOS_ENABLE_CUDA)
+  if constexpr (LB == 0 && LA <= 2 && ND == 1 && std::is_same_v<T, float>) {
+    const int team = Kokkos::min(128, (a.max_batch + 31) / 32 * 32);
+    Kokkos::parallel_for("kint::cosx::esp",
+                         Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<256, 4>>(
+                             a.nb * k.nseg * ngroup, team)
+                             .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())),
+                         k);
+  } else if constexpr (LA == 1 && LB == 1 && ND == 1 && std::is_same_v<T, float>) {
+    const int team = Kokkos::min(128, (a.max_batch + 31) / 32 * 32);
+    Kokkos::parallel_for("kint::cosx::esp",
+                         Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<256, 3>>(
+                             a.nb * k.nseg * ngroup, team)
+                             .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())),
+                         k);
+  } else {
+    constexpr int TMAX = 256;
+    const int team = Kokkos::min(TMAX, (a.max_batch + 31) / 32 * 32);
+    Kokkos::parallel_for("kint::cosx::esp",
+                         Teams<TMAX>(a.nb * k.nseg * ngroup, team)
+                             .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())),
+                         k);
+  }
+#else
   // the team strides over a batch's points: at most 256 threads, so the
   // launch bounds give each up to 512 registers on HIP
   constexpr int TMAX = 256;
@@ -65,6 +93,7 @@ void run_cosx_esp_nd(const CosxEspLaunch &a, int ngroup) {
       Teams<TMAX>(a.nb * k.nseg * ngroup, team)
           .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())),
       k);
+#endif
 }
 
 // Several F columns (non-Rys classes): groups of COSX_ND per integral, then

@@ -293,9 +293,12 @@ void cosx_sum_slabs(float *G, size_t slab, int ns) { sum_slabs(G, slab, ns); }
 } // namespace detail
 
 void COSXPlan::Impl::collocate(int g0, int np, double *X) const {
-  Kokkos::deep_copy(Kokkos::View<double *, MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-                        X, size_t(np) * ao.nbf()),
-                    0.0);
+#if !KINT_DEVICE
+  using K = detail::CollocationSimdKernel;
+  const int nt = (np + K::TILE - 1) / K::TILE;
+  K k{ao.device(), ao.pure(), grid.device().points, g0, np, nt, np, X};
+  Kokkos::parallel_for("kint::cosx::collocation", Range<>(0, ao.nshells() * nt), k);
+#else
   detail::CollocationKernel k{ao.device(), ao.pure(), grid.device().points, g0, np, np, X};
   Kokkos::parallel_for(
       "kint::cosx::collocation",
@@ -303,6 +306,7 @@ void COSXPlan::Impl::collocate(int g0, int np, double *X) const {
                             Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
           {0, 0}, {np, ao.nshells()}),
       k);
+#endif
 }
 
 void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void *Fv, void *G,
@@ -322,6 +326,7 @@ void COSXPlan::Impl::esp_chunk(int b0, int nb, int g0, int chunk_ld, const void 
   L.sel = sc.sel;
   L.F = Fv;
   L.G = G;
+  L.nbf = ao.nbf();
   L.nshell = ao.nshells();
   L.b0 = b0;
   L.nb = nb;
@@ -386,36 +391,53 @@ COSXPlan::COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts)
   // Shell pairs by class (la >= lb, larger-l shell first), sorted by first shell.
   const auto &sh = ao.shells();
   const int nl = ao.max_l() + 1;
+  const int nsh_tot = ao.nshells();
+  const bool ao_pure = ao.pure();
   struct Rec {
     int a, b;
     PairBound pb;
   };
+  std::vector<std::vector<Rec>> per_row(nsh_tot);
+  Kokkos::parallel_for(
+      "kint::cosx::pair_bounds",
+      Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace, Kokkos::Schedule<Kokkos::Dynamic>>(
+          0, nsh_tot),
+      [&](const int i) {
+        auto &row = per_row[i];
+        row.reserve(i + 1);
+        for (int j = 0; j <= i; ++j) {
+          int a = i, b = j;
+          if (sh[a].l < sh[b].l)
+            std::swap(a, b);
+          auto pb = pair_bound(sh[a], sh[b], ao_pure);
+          if (!pb.any)
+            continue;
+          row.push_back({a, b, std::move(pb)});
+        }
+      });
   std::vector<std::vector<Rec>> buckets(nl * nl);
-  for (int i = 0; i < ao.nshells(); ++i)
-    for (int j = 0; j <= i; ++j) {
-      int a = i, b = j;
-      if (sh[a].l < sh[b].l)
-        std::swap(a, b);
-      auto pb = pair_bound(sh[a], sh[b], ao.pure());
-      if (!pb.any)
-        continue;
-      buckets[sh[a].l * nl + sh[b].l].push_back({a, b, pb});
-    }
+  for (int i = 0; i < nsh_tot; ++i)
+    for (auto &r : per_row[i])
+      buckets[sh[r.a].l * nl + sh[r.b].l].push_back(std::move(r));
   for (int la = 0; la < nl; ++la)
     for (int lb = 0; lb <= la; ++lb) {
       auto &bk = buckets[la * nl + lb];
       if (bk.empty())
         continue;
-      std::stable_sort(bk.begin(), bk.end(), [](const Rec &x, const Rec &y) { return x.a < y.a; });
+      std::stable_sort(bk.begin(), bk.end(), [](const Rec &x, const Rec &y) {
+        return x.a != y.a ? x.a < y.a : x.b < y.b;
+      });
       const size_t n = bk.size();
       size_t nprim = 0;
       for (auto &r : bk)
         nprim += r.pb.prims.size();
       CosxPairs cp;
-      cp.pa = decltype(cp.pa)("kint::cosx::pa", n);
-      cp.pb = decltype(cp.pb)("kint::cosx::pb", n);
-      cp.prim_off = decltype(cp.prim_off)("kint::cosx::prim_off", n + 1);
-      cp.prim = decltype(cp.prim)("kint::cosx::prim", nprim);
+      cp.pa = decltype(cp.pa)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::cosx::pa"), n);
+      cp.pb = decltype(cp.pb)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::cosx::pb"), n);
+      cp.prim_off = decltype(cp.prim_off)(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::cosx::prim_off"), n + 1);
+      cp.prim = decltype(cp.prim)(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::cosx::prim"), nprim);
       auto hpo = Kokkos::create_mirror_view(cp.prim_off);
       auto hpr = Kokkos::create_mirror_view(cp.prim);
       hpo(0) = 0;
@@ -434,7 +456,8 @@ COSXPlan::COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts)
       }
       Kokkos::deep_copy(cp.prim_off, hpo);
       Kokkos::deep_copy(cp.prim, hpr);
-      cp.ab = decltype(cp.ab)("kint::cosx::ab", nprim);
+      cp.ab =
+          decltype(cp.ab)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::cosx::ab"), nprim);
       {
         auto h = Kokkos::create_mirror_view(cp.ab);
         size_t q = 0;
@@ -446,7 +469,8 @@ COSXPlan::COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts)
           }
         Kokkos::deep_copy(cp.ab, h);
       }
-      cp.primf = decltype(cp.primf)("kint::cosx::primf", nprim);
+      cp.primf = decltype(cp.primf)(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::cosx::primf"), nprim);
       auto hpf = Kokkos::create_mirror_view(cp.primf);
       for (size_t k = 0, q = 0; k < n; ++k) {
         const auto &A = sh[bk[k].a].center, &B = sh[bk[k].b].center;
@@ -469,7 +493,8 @@ COSXPlan::COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts)
       Kokkos::deep_copy(cp.primf, hpf);
       auto hpa = Kokkos::create_mirror_view(cp.pa);
       auto hpb = Kokkos::create_mirror_view(cp.pb);
-      cp.screen = decltype(cp.screen)("kint::cosx::screen", n);
+      cp.screen = decltype(cp.screen)(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::cosx::screen"), n);
       auto hs = Kokkos::create_mirror_view(cp.screen);
       // the factor of each item's bound on |dK|_F: sqrt(nfa nfb) for the
       // functions' sums, the shells' F norms entering once each when a != b
@@ -575,6 +600,19 @@ COSXPlan::COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts)
     Matrix Snum("kint::cosx::Snum", nbf, nbf);
     Workspace::Frame f(im.ws);
     auto X = im.ws.take<double>(size_t(maxpts) * nbf);
+#if !KINT_DEVICE
+    for (size_t c = 0; c + 1 < im.chunk_batch.size(); ++c) {
+      const int g0 = im.batch_offset_host[im.chunk_batch[c]];
+      const int np = im.batch_offset_host[im.chunk_batch[c + 1]] - g0;
+      im.collocate(g0, np, X.data());
+      linalg::syrk_lower(linalg::Op::T, nbf, np, 1.0, X.data(), np, c == 0 ? 0.0 : 1.0, Snum.data(),
+                         nbf);
+    }
+    Kokkos::parallel_for("kint::cosx::sym_snum", Range<>(0, nbf), [=](const int j) {
+      for (int i = 0; i < j; ++i)
+        Snum(i, j) = Snum(j, i);
+    });
+#else
     for (size_t c = 0; c + 1 < im.chunk_batch.size(); ++c) {
       const int g0 = im.batch_offset_host[im.chunk_batch[c]];
       const int np = im.batch_offset_host[im.chunk_batch[c + 1]] - g0;
@@ -583,6 +621,7 @@ COSXPlan::COSXPlan(const Basis &ao, const MolecularGrid &grid, COSXOptions opts)
                    c == 0 ? 0.0 : 1.0, Snum.data(), nbf,
                    device_fp64_weak ? linalg::Precision::FP64Emulated : linalg::Precision::FP64);
     }
+#endif
     im.xnorm = std::sqrt(detail::cosx_max_row_sum(Snum)) * (1.0 + 1e-12);
     if (opts.overlap_fit)
       im.Lsn = Snum;

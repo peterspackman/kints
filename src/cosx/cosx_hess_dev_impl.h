@@ -36,12 +36,36 @@ KINT_FN void cosx_axis_vectors(const HermiteE1D<LA, LBX, T> &E, int i, int j, T 
   }
 }
 
+// Dynamic-bounds Hermite sum for higher angular momentum (NT > 6) where
+// triple-nested #pragma unroll would generate thousands of instructions per call.
+template <typename T>
+KINT_FN T cosx_hsum_dyn(const T *ex, int nx, const T *ey, int ny, const T *ez, int nz, int sx,
+                        int sy, int sz, int lr, const T *R) {
+  const int sxy = sx + sy + sz;
+  T s = 0;
+  for (int t = 0; t < nx && t + sxy <= lr; ++t) {
+    T su = 0;
+    for (int u = 0; u < ny && t + u + sxy <= lr; ++u) {
+      T sv = 0;
+      const int vmax = lr - t - u - sxy + 1;
+      const int nzv = nz < vmax ? nz : vmax;
+      for (int v = 0; v < nzv; ++v)
+        sv += ez[v] * R[hermite_index(t + sx, u + sy, v + sz)];
+      su += ey[u] * sv;
+    }
+    s += ex[t] * su;
+  }
+  return s;
+}
+
 // sum_tuv ex_t ey_u ez_v R(t + SX, u + SY, v + SZ) over t < nx, u < ny,
 // v < nz: the loops unrolled to NT per axis with the extents as guards, and
 // terms past R's degree LR dropped, so every index is known at compile time.
 template <int NT, int LR, int SX, int SY, int SZ, typename T>
 KINT_FN T cosx_hsum_fixed(const T *ex, int nx, const T *ey, int ny, const T *ez, int nz,
                           const T *R) {
+  if constexpr (NT > 6)
+    return cosx_hsum_dyn(ex, nx, ey, ny, ez, nz, SX, SY, SZ, LR, R);
   T s = 0;
 #pragma unroll
   for (int t = 0; t < NT; ++t) {
@@ -203,16 +227,29 @@ template <int LA, int LB, bool PURE, typename Real> struct CosxHessDerivKernel {
           const int iab = ia * NCB + ib;
           const Real *R = pq.R;
           // d < 3: B along d; d >= 3: the point along d - 3
-          static_for<6>([&](auto c) {
-            constexpr int d = decltype(c)::value;
-            constexpr int o[3] = {d == 0, d == 1, d == 2}, sh[3] = {d == 3, d == 4, d == 5};
-            const Real v = cosx_hsum_fixed<NE, L + 1, sh[0], sh[1], sh[2], Real>(
-                e[o[0]][0], n0[0] + o[0], e[o[1]][1], n0[1] + o[1], e[o[2]][2], n0[2] + o[2], R);
-            if constexpr (d < 3)
-              dB[d][iab] += pq.pref * v;
-            else
-              dC[d - 3][iab] -= pq.pref * v;
-          });
+          if constexpr (NE <= 6) {
+            static_for<6>([&](auto c) {
+              constexpr int d = decltype(c)::value;
+              constexpr int o[3] = {d == 0, d == 1, d == 2}, sh[3] = {d == 3, d == 4, d == 5};
+              const Real v = cosx_hsum_fixed<NE, L + 1, sh[0], sh[1], sh[2], Real>(
+                  e[o[0]][0], n0[0] + o[0], e[o[1]][1], n0[1] + o[1], e[o[2]][2], n0[2] + o[2], R);
+              if constexpr (d < 3)
+                dB[d][iab] += pq.pref * v;
+              else
+                dC[d - 3][iab] -= pq.pref * v;
+            });
+          } else {
+            for (int d = 0; d < 6; ++d) {
+              const int o0 = d == 0, o1 = d == 1, o2 = d == 2;
+              const int s0 = d == 3, s1 = d == 4, s2 = d == 5;
+              const Real v = cosx_hsum_dyn(e[o0][0], n0[0] + o0, e[o1][1], n0[1] + o1, e[o2][2],
+                                           n0[2] + o2, s0, s1, s2, L + 1, R);
+              if (d < 3)
+                dB[d][iab] += pq.pref * v;
+              else
+                dC[d - 3][iab] -= pq.pref * v;
+            }
+          }
         }
       }
     }
@@ -394,16 +431,26 @@ template <int LA, int LB, bool PURE, typename Real> struct CosxHessSecondKernel 
                                                 e[2][d]);
             n[d] = I[d] + J[d] + 1;
           }
-          static_for<21>([&](auto c) {
-            constexpr CosxCombo q = cosx_combo(decltype(c)::value);
-            const Real v = cosx_hsum_fixed<NT, L + 2, q.s[0], q.s[1], q.s[2], Real>(
-                e[q.o[0]][0], n[0] + q.o[0], e[q.o[1]][1], n[1] + q.o[1], e[q.o[2]][2],
-                n[2] + q.o[2], R);
-            if constexpr (q.neg)
-              sum[decltype(c)::value] -= wab * v;
-            else
-              sum[decltype(c)::value] += wab * v;
-          });
+          if constexpr (NT <= 6) {
+            static_for<21>([&](auto c) {
+              constexpr CosxCombo q = cosx_combo(decltype(c)::value);
+              const Real v = cosx_hsum_fixed<NT, L + 2, q.s[0], q.s[1], q.s[2], Real>(
+                  e[q.o[0]][0], n[0] + q.o[0], e[q.o[1]][1], n[1] + q.o[1], e[q.o[2]][2],
+                  n[2] + q.o[2], R);
+              if constexpr (q.neg)
+                sum[decltype(c)::value] -= wab * v;
+              else
+                sum[decltype(c)::value] += wab * v;
+            });
+          } else {
+            for (int c = 0; c < 21; ++c) {
+              const CosxCombo q = cosx_combo(c);
+              const Real v = cosx_hsum_dyn(e[q.o[0]][0], n[0] + q.o[0], e[q.o[1]][1],
+                                           n[1] + q.o[1], e[q.o[2]][2], n[2] + q.o[2], q.s[0],
+                                           q.s[1], q.s[2], L + 2, R);
+              sum[c] += q.neg ? -(wab * v) : (wab * v);
+            }
+          }
         }
       }
     }
