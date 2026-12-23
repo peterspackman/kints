@@ -93,6 +93,12 @@ void gemv(Op ta, int m, int n, double alpha, const double *A, int lda, const dou
           double *y) {
   check(cublasDgemv(handles().blas, op(ta), m, n, &alpha, A, lda, x, 1, &beta, y, 1), "dgemv");
 }
+void syrk_lower(Op t, int n, int k, double alpha, const double *A, int lda, double beta, double *C,
+                int ldc) {
+  check(cublasDsyrk(handles().blas, CUBLAS_FILL_MODE_LOWER, op(t), n, k, &alpha, A, lda, &beta, C,
+                    ldc),
+        "dsyrk");
+}
 int potrf_lower(int n, double *A, int lda) {
   auto &h = handles();
   int lwork = 0;

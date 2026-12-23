@@ -60,6 +60,7 @@ inline constexpr bool device_fp64_weak = false;
 
 inline constexpr int max_l_ao = 4;  // g; raise with the generated tables
 inline constexpr int max_l_aux = 6; // i
+inline constexpr double two_pi_5_2 = 34.98683665524972497; // 2 pi^(5/2)
 
 // 1/sqrt(x) in float to a few ulp, without the IEEE divide's slow path.
 KOKKOS_FORCEINLINE_FUNCTION float fast_rsqrt(float x) {

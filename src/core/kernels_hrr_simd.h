@@ -35,15 +35,24 @@ constexpr int reg_block(int n) {
   return 1;
 }
 
-// f(k0, size) over [0, N) in register blocks of at most B, both as
-// compile-time constants.
+// f(k0, size) over [0, N) in register blocks of at most B: compile-time k0
+// for small N (<= 2 B), loop over full blocks of compile-time size B for large
+// N so high-L kernels (NH up to 220) do not expand 10-14 copies of inner loops.
 template <int N, int B, typename F> inline void reg_blocks_ct(F &&f) {
-  constexpr int nb = (N + B - 1) / B;
-  [&]<int... K>(std::integer_sequence<int, K...>) {
-    (f(std::integral_constant<int, K * B>{},
-       std::integral_constant<int, (K * B + B <= N ? B : N - K * B)>{}),
-     ...);
-  }(std::make_integer_sequence<int, nb>{});
+  if constexpr (N <= 2 * B) {
+    constexpr int nb = (N + B - 1) / B;
+    [&]<int... K>(std::integer_sequence<int, K...>) {
+      (f(std::integral_constant<int, K * B>{},
+         std::integral_constant<int, (K * B + B <= N ? B : N - K * B)>{}),
+       ...);
+    }(std::make_integer_sequence<int, nb>{});
+  } else {
+    constexpr int nfull = N / B, rem = N % B;
+    for (int k0 = 0; k0 < nfull * B; k0 += B)
+      f(k0, std::integral_constant<int, B>{});
+    if constexpr (rem > 0)
+      f(nfull * B, std::integral_constant<int, rem>{});
+  }
 }
 
 // Hermite triples of t + u + v <= L in a dense (L+1)^3 array, so a shift by
@@ -209,6 +218,10 @@ inline void hrr_ct(const S *AB, const vd *in, vd *out, vd *t0, vd *t1) {
     for (int r = 0; r < ncart(LA); ++r)
       for (int c = 0; c < NCOL; ++c)
         out[r * ORS + c * OCS] = in[r * IRS + c * ICS];
+  } else if constexpr (HrrTable<LA, LB>::N > 64) {
+    // High-L transfers (up to 1,705 steps for (5,4)) overflow I-cache and
+    // dominate GCC compile time if fully expanded via integer_sequence.
+    hrr<LA, LB, S>(AB, NCOL, in, IRS, ICS, out, ORS, OCS, t0, t1);
   } else {
     constexpr int CB = hrr_cols;
     const S ab[3] = {AB[0], AB[1], AB[2]};
@@ -262,6 +275,30 @@ inline void hrr_adj_ct(const S *AB, const vd *in, vd *out, vd *t0, vd *t1) {
     for (int r = 0; r < ncart(LA); ++r)
       for (int c = 0; c < NCOL; ++c)
         out[r * ORS + c * OCS] = in[r * IRS + c * ICS];
+  } else if constexpr (HrrTable<LA, LB>::N > 64) {
+    static constexpr HrrTable<LA, LB> tab{};
+    const S ab[3] = {AB[0], AB[1], AB[2]};
+    vd *bufs[2] = {t0, t1};
+    for (int c = 0; c < NCOL; ++c) {
+      const vd *g = in + c * ICS;
+      size_t grs = IRS;
+      for (int j = LB; j >= 1; --j) {
+        const bool to_out = j == 1;
+        vd *dst = to_out ? out + c * OCS : bufs[(j - 1) & 1];
+        const size_t drs = to_out ? ORS : 1;
+        const int nrow = hrr_level_rows(LA, LB, j - 1);
+        for (int r = 0; r < nrow; ++r)
+          dst[r * drs] = vd(0.0);
+        const int k0 = j == 1 ? 0 : tab.level_end[j - 1], k1 = tab.level_end[j];
+        for (int k = k0; k < k1; ++k) {
+          const vd gd = g[tab.dst[k] * grs];
+          dst[tab.s1[k] * drs] += gd;
+          dst[tab.s0[k] * drs] += ab[tab.d[k]] * gd;
+        }
+        g = dst;
+        grs = drs;
+      }
+    }
   } else {
     const S ab[3] = {AB[0], AB[1], AB[2]};
     for (int c = 0; c < NCOL; ++c)

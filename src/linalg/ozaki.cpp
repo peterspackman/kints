@@ -20,11 +20,18 @@ constexpr int inverse_mod(int a, int m) {
   return 0;
 }
 
+template <int N> struct InvTable {
+  uint8_t inv[N][N]{};
+  constexpr InvTable() {
+    for (int l = 0; l < N; ++l)
+      for (int j = 0; j < l; ++j)
+        inv[l][j] = uint8_t(inverse_mod(moduli[j], moduli[l]));
+  }
+};
+
 // Compile-time modulus set, so every % is by a constant.
 template <int N> struct Moduli {
   static constexpr int m(int l) { return moduli[l]; }
-  // inv(j, l) = m_j^-1 mod m_l
-  static constexpr int inv(int j, int l) { return inverse_mod(moduli[j], moduli[l]); }
 };
 
 template <int M> KINT_FN int sym_mod(int32_t v) { // -> [-(M/2), M - 1 - M/2]
@@ -60,6 +67,15 @@ template <int M> struct Reduce {
   size_t offset;
   KINT_FN void operator()(size_t idx) const { r8(offset + idx) = int8_t(sym_mod<M>(c32(idx))); }
 };
+
+// Dispatch the 20 Reduce<M> kernels once rather than once per (N, q) pair.
+void reduce_modulus(int q, const UView<int32_t> &c32, const UView<int8_t> &r8, size_t offset,
+                    size_t mn) {
+  detail::dispatch_l<max_moduli>(q, [&](auto Q) {
+    Kokkos::parallel_for("kint::ozaki::reduce", Range<>(0, mn),
+                         Reduce<moduli[Q()]>{c32, r8, offset});
+  });
+}
 
 int pad4(int x) { return (x + 3) & ~3; }
 // the padded inner extent: cuBLAS has no int8 GEMM for small k (64 fails)
@@ -107,13 +123,13 @@ void gemm_impl(const Operand &A, const Operand &B, double alpha, double beta, do
   Workspace::Frame frame(ws);
   auto c32 = ws.take<int32_t>(mn);
   auto r8 = ws.take<int8_t>(size_t(N) * mn);
-  static_for<N>([&](auto q) {
-    linalg::gemm_i8(mp, np, kp, A.residues.data() + size_t(q()) * mp * kp, kp,
-                    B.residues.data() + size_t(q()) * np * kp, kp, c32.data(), mp);
-    Kokkos::parallel_for("kint::ozaki::reduce", Range<>(0, mn),
-                         Reduce<Moduli<N>::m(q())>{c32, r8, q() * mn});
-  });
+  for (int q = 0; q < N; ++q) {
+    linalg::gemm_i8(mp, np, kp, A.residues.data() + size_t(q) * mp * kp, kp,
+                    B.residues.data() + size_t(q) * np * kp, kp, c32.data(), mp);
+    reduce_modulus(q, c32, r8, size_t(q) * mn, mn);
+  }
   auto ea = A.exponent, eb = B.exponent;
+  constexpr InvTable<N> inv_tbl{};
   Kokkos::parallel_for(
       "kint::ozaki::garner", Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {B.n, A.n}),
       KOKKOS_LAMBDA(int j, int i) {
@@ -121,17 +137,18 @@ void gemm_impl(const Operand &A, const Operand &B, double alpha, double beta, do
         int d[N];
         // symmetric mixed-radix digits: x = d0 + d1 m0 + d2 m0 m1 + ...
         static_for<N>([&](auto l) {
-          constexpr int M = Moduli<N>::m(l());
-          int t = r8(l() * mn + idx);
-          static_for<l()>([&](auto q) {
-            t = (t - d[q()]) % M;
+          constexpr int L = l();
+          constexpr int M = Moduli<N>::m(L);
+          int t = r8(L * mn + idx);
+          for (int q = 0; q < L; ++q) {
+            t = (t - d[q]) % M;
             if (t < 0)
               t += M;
-            t = (t * Moduli<N>::inv(q(), l())) % M;
-          });
-          if constexpr (l() > 0)
+            t = (t * int(inv_tbl.inv[L][q])) % M;
+          }
+          if constexpr (L > 0)
             t = t > M - 1 - M / 2 ? t - M : t;
-          d[l()] = t;
+          d[L] = t;
         });
         double x = d[N - 1];
         static_for<N - 1>([&](auto r) {

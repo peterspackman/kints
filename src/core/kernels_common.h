@@ -27,9 +27,12 @@ template <int L, typename T, typename RFn>
 KINT_FN void single_centre_contract(bool pure, T g, bool ket, RFn &&r, T *out) {
   if (pure) {
     T scale = T(1);
+    if constexpr (L > 0) {
+      const T inv2g = T(0.5) / g;
 #pragma unroll
-    for (int i = 0; i < L; ++i)
-      scale /= (g + g);
+      for (int i = 0; i < L; ++i)
+        scale *= inv2g;
+    }
     if (ket && (L & 1))
       scale = -scale;
     generated::SphTransform<L>::apply(

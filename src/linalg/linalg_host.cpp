@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <unistd.h>
 // Host BLAS/LAPACK backend (Fortran ABI, any BLAS).
 #include <kint/linalg.h>
@@ -12,6 +13,8 @@ void sgemm_(const char *, const char *, const int *, const int *, const int *, c
             const int *);
 void dgemv_(const char *, const int *, const int *, const double *, const double *, const int *,
             const double *, const int *, const double *, double *, const int *);
+void dsyrk_(const char *, const char *, const int *, const int *, const double *, const double *,
+            const int *, const double *, double *, const int *);
 void dpotrf_(const char *, const int *, double *, const int *, int *);
 void dsyevd_(const char *, const char *, const int *, double *, const int *, double *, double *,
              const int *, int *, const int *, int *);
@@ -46,6 +49,11 @@ void gemv(Op ta, int m, int n, double alpha, const double *A, int lda, const dou
   ExecSpace().fence();
   const int one = 1;
   dgemv_(op(ta), &m, &n, &alpha, A, &lda, x, &one, &beta, y, &one);
+}
+void syrk_lower(Op t, int n, int k, double alpha, const double *A, int lda, double beta, double *C,
+                int ldc) {
+  ExecSpace().fence();
+  dsyrk_("L", op(t), &n, &k, &alpha, A, &lda, &beta, C, &ldc);
 }
 int potrf_lower(int n, double *A, int lda) {
   ExecSpace().fence();
@@ -85,7 +93,25 @@ void gemm_i8(int m, int n, int k, const int8_t *A, int lda, const int8_t *B, int
                        });
   ExecSpace().fence();
 }
-size_t cache_bytes() { return size_t(32) << 20; }
+size_t cache_bytes() {
+  static const size_t bytes = []() -> size_t {
+    if (FILE *f = std::fopen("/sys/devices/system/cpu/cpu0/cache/index3/size", "r")) {
+      unsigned long v = 0;
+      char u = 0;
+      const int n = std::fscanf(f, "%lu%c", &v, &u);
+      std::fclose(f);
+      if (n >= 1 && v > 0) {
+        if (u == 'K' || u == 'k')
+          return size_t(v) << 10;
+        if (u == 'M' || u == 'm')
+          return size_t(v) << 20;
+        return size_t(v);
+      }
+    }
+    return size_t(32) << 20;
+  }();
+  return bytes;
+}
 bool has_fp64_emulation() { return false; }
 size_t free_bytes() { return size_t(sysconf(_SC_AVPHYS_PAGES)) * size_t(sysconf(_SC_PAGESIZE)); }
 

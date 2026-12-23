@@ -29,6 +29,12 @@ void gemm_strided_batched(Op ta, Op tb, int m, int n, int k, double alpha, const
 void gemv(Op ta, int m, int n, double alpha, const double *A, int lda, const double *x, double beta,
           double *y);
 
+// Lower triangle of symmetric rank-k update:
+//   t == N: C := alpha A A^T + beta C   (A is n x k)
+//   t == T: C := alpha A^T A + beta C   (A is k x n)
+void syrk_lower(Op t, int n, int k, double alpha, const double *A, int lda, double beta, double *C,
+                int ldc);
+
 // In-place lower Cholesky factor of a symmetric positive definite matrix.
 // Returns the LAPACK info (0 on success).
 int potrf_lower(int n, double *A, int lda);
