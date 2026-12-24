@@ -59,6 +59,7 @@ EriDevClass to_device(const EriClass &c) {
   d.Q = up(Q, "kint::eri::Q");
   d.prim = up(prim, "kint::eri::prim");
   d.nprim = int(po.back());
+  d.profile.build(Q, d.nprim);
   return d;
 }
 
@@ -209,47 +210,87 @@ Matrix eri_jk_gradient(const ERIPlan::Impl &im, const Matrix &DJ, const std::vec
   }
   Kokkos::View<double *[8], Kokkos::LayoutRight, MemSpace> acc("kint::eri::grad_acc",
                                                                std::max(1, off.back()));
-  Kokkos::View<double *[8], Kokkos::LayoutRight, MemSpace> rows(
-      "kint::eri::grad_rows", size_t(std::max(1, most)) * eri_dev_max_seg);
-  if (cut >= 0.0)
+  if (cut >= 0.0) {
+    const auto &streams = gpu_streams();
+    const bool prof = laps.on();
+    const int ns = prof ? 1 : int(streams.size());
+    struct GradItem {
+      size_t x, y;
+      bool use_f32;
+      double lo, hi;
+    };
+    std::vector<GradItem> items;
+    std::vector<GpuTask> tasks;
     for (size_t x = 0; x < dev.size(); ++x)
       for (size_t y = 0; y < dev.size(); ++y) {
         const auto &bra = dev[x], &ket = dev[y];
         if (!bra.npairs || !ket.npairs)
           continue;
-        auto a = im.dev_args(bra, ket);
-        a.mode = EriDevMode::Gradient;
-        a.cut = cut;
-        a.DJ = DJ.data();
-        a.DJf = DJf.data();
-        a.ndk = int(DK.size());
-        for (int s = 0; s < a.ndk; ++s) {
-          a.DK[s] = DK[s].data();
-          a.DKf[s] = DKf[s].data();
-        }
-        a.jf = jf;
-        a.kf = kf;
-        a.rows = rows;
-        laps.skip();
-        const int o = off[x];
-        int nseg_last = 0;
-        eri_launch_mixed(a, bra.la, bra.lb, ket.la, ket.lb, cut32, [&](const int nseg) {
-          nseg_last = nseg;
-          Kokkos::parallel_for(
-              "kint::eri::grad_sum", Range<>(0, 7 * bra.npairs), KOKKOS_LAMBDA(const int i) {
-                const int p = i / 7, d = i % 7;
-                double v = 0.0;
-                for (int sg = 0; sg < nseg; ++sg)
-                  v += rows(p * nseg + sg, d);
-                acc(o + p, d) += v;
-              });
-        });
-        if (laps.on())
-          laps.lap("(" + std::to_string(bra.la) + std::to_string(bra.lb) + "|" +
-                   std::to_string(ket.la) + std::to_string(ket.lb) + ") " +
-                   std::to_string(bra.npairs) + " x " + std::to_string(ket.npairs) + " seg " +
-                   std::to_string(nseg_last));
+        const double lcost = double(nherm(bra.la + bra.lb)) * double(nherm(ket.la + ket.lb)) *
+                             double(ncart(bra.la) * ncart(bra.lb)) * bra.profile.avg_prim *
+                             ket.profile.avg_prim;
+        auto add_item = [&](double lo, double hi, bool use_f32) {
+          const double nq = estimate_quartets(bra.profile, ket.profile, lo, hi, 1.0);
+          if (nq <= 0.0)
+            return;
+          const double cost = nq * lcost * (use_f32 ? 0.25 : 1.0);
+          tasks.push_back({int(items.size()), cost, 0});
+          items.push_back({x, y, use_f32, lo, hi});
+        };
+        add_item(f32 ? cut32 : cut, 0.0, false);
+        if (f32)
+          add_item(cut, cut32, true);
       }
+    const auto sched = schedule_lpt(std::move(tasks), ns);
+    const int nused = std::min<int>(ns, int(sched.size()));
+    std::vector<Kokkos::View<double *[8], Kokkos::LayoutRight, MemSpace>> rows_v(
+        std::max(1, nused));
+    for (int s = 0; s < nused; ++s)
+      rows_v[s] = Kokkos::View<double *[8], Kokkos::LayoutRight, MemSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("kint::eri::grad_rows")),
+          size_t(std::max(1, most)) * eri_dev_max_seg);
+    ExecSpace().fence();
+    for (const auto &t : sched) {
+      const auto &it = items[t.id];
+      const auto &bra = dev[it.x], &ket = dev[it.y];
+      const auto &sp = prof ? ExecSpace() : streams[t.stream];
+      auto rows = rows_v[prof ? 0 : t.stream];
+      auto a = im.dev_args(bra, ket);
+      a.mode = EriDevMode::Gradient;
+      a.cut = it.lo;
+      a.cut_hi = it.hi;
+      a.DJ = DJ.data();
+      a.DJf = DJf.data();
+      a.ndk = int(DK.size());
+      for (int s = 0; s < a.ndk; ++s) {
+        a.DK[s] = DK[s].data();
+        a.DKf[s] = DKf[s].data();
+      }
+      a.jf = jf;
+      a.kf = kf;
+      a.rows = rows;
+      a.space = sp;
+      laps.skip();
+      const int nseg = eri_launch_dev(a, bra.la, bra.lb, ket.la, ket.lb, it.use_f32);
+      const int o = off[it.x];
+      Kokkos::parallel_for(
+          "kint::eri::grad_sum", Range<>(sp, 0, 7 * bra.npairs), KOKKOS_LAMBDA(const int i) {
+            const int p = i / 7, d = i % 7;
+            double v = 0.0;
+            for (int sg = 0; sg < nseg; ++sg)
+              v += rows(p * nseg + sg, d);
+            if (v != 0.0)
+              Kokkos::atomic_add(&acc(o + p, d), v);
+          });
+      if (prof)
+        laps.lap("(" + std::to_string(bra.la) + std::to_string(bra.lb) + "|" +
+                 std::to_string(ket.la) + std::to_string(ket.lb) + (it.use_f32 ? " f32) " : ") ") +
+                 std::to_string(bra.npairs) + " x " + std::to_string(ket.npairs) + " seg " +
+                 std::to_string(nseg));
+    }
+    if (!prof)
+      fence_streams(streams, nused);
+  }
   laps.print("jk_gradient kernels");
   // to the shells, in pair order; the ket centres arrived as bras, hence 2
   auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, acc);
@@ -278,25 +319,12 @@ Matrix eri_jk_gradient(const ERIPlan::Impl &im, const Matrix &DJ, const std::vec
 
 namespace {
 
-// Stream instances for the small J and K launches, made on first use and
-// released before Kokkos finalizes.
-const std::vector<ExecSpace> &eri_streams() {
-  static std::vector<ExecSpace> *s = nullptr;
-  if (!s) {
-    s = new std::vector<ExecSpace>(
-        Kokkos::Experimental::partition_space(ExecSpace(), std::vector<int>(8, 1)));
-    Kokkos::push_finalize_hook([] {
-      delete s;
-      s = nullptr;
-    });
-  }
-  return *s;
-}
-
 int eri_j_launch(const EriJArgs &a, int lab, int lcd, int nprim, bool f32) {
   dispatch_l<2 * eri_max_l + 1>(lab, [&](auto LAB) {
     dispatch_l<2 * eri_max_l + 1>(lcd, [&](auto LCD) {
-      if constexpr (!dev_built(LAB() / 2 + LAB() % 2, 0, LCD() / 2 + LCD() % 2))
+      if constexpr (LAB() < LCD())
+        throw std::logic_error("kint: eri_j_launch requires LAB >= LCD");
+      else if constexpr (!dev_built(LAB() / 2 + LAB() % 2, 0, LCD() / 2 + LCD() % 2))
         throw std::runtime_error("kint: four-centre device class not compiled (KINT_DEV_MAX_L)");
       else if (f32)
         eri_j_dev<LAB(), LCD(), float>(a, nprim);
@@ -316,35 +344,34 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
   const bool f32 = cut32 > cut;
   ensure_dev_tables(im, f32);
   const auto &dev = im.dev;
-  if (im.j_owner.empty())
-    im.j_owner.resize(dev.size());
+  if (im.j_side.size() != dev.size())
+    im.j_side.resize(dev.size());
   const auto first_bf = im.ao.device().first_bf;
   const double *Dp = D.data();
-  // per class: rho, deg max|D| per pair (owner cached on im)
-  struct Side {
-    Kokkos::View<double *, MemSpace> rho, dmax;
-    Kokkos::View<float *, MemSpace> rho_f;
-  };
-  std::vector<Side> side(dev.size());
   double dmax_all = 0.0;
   for (size_t c = 0; c < dev.size(); ++c) {
     const auto &d = dev[c];
     if (!d.npairs)
       continue;
-    auto &s = side[c];
+    auto &s = im.j_side[c];
     const int NH = nherm(d.la + d.lb), TS = eri_etab_size(d.la, d.lb);
     const int nfa = nbf_shell(d.la, pure), nfb = nbf_shell(d.lb, pure);
-    const bool need_owner = im.j_owner[c].extent(0) != size_t(d.nprim);
+    const bool need_owner = s.owner.extent(0) != size_t(d.nprim);
     if (need_owner)
-      im.j_owner[c] = Kokkos::View<int *, MemSpace>(
+      s.owner = Kokkos::View<int *, MemSpace>(
           Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::owner"), d.nprim);
-    s.rho = Kokkos::View<double *, MemSpace>(
-        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::rho"), size_t(d.nprim) * NH);
-    s.dmax = Kokkos::View<double *, MemSpace>(
-        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::dmax"), d.npairs);
-    auto owner = im.j_owner[c];
+    if (s.rho.extent(0) != size_t(d.nprim) * NH) {
+      s.rho = Kokkos::View<double *, MemSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::rho"), size_t(d.nprim) * NH);
+      s.dmax = Kokkos::View<double *, MemSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::dmax"), d.npairs);
+      s.wacc = Kokkos::View<double *, MemSpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::wacc"), size_t(d.nprim) * NH);
+    }
+    auto owner = s.owner;
+    auto rho = s.rho, dmax = s.dmax, wacc = s.wacc;
+    Kokkos::deep_copy(wacc, 0.0);
     auto po = d.prim_off, sa = d.sa, sb = d.sb;
-    auto rho = s.rho, dmax = s.dmax;
     auto tab = d.etab;
     double m = 0.0;
     Kokkos::parallel_reduce(
@@ -374,8 +401,9 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
         Kokkos::Max<double>(m));
     dmax_all = std::max(dmax_all, m);
     if (f32) {
-      s.rho_f = Kokkos::View<float *, MemSpace>(
-          Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::rho_f"), rho.size());
+      if (s.rho_f.extent(0) != rho.size())
+        s.rho_f = Kokkos::View<float *, MemSpace>(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::rho_f"), rho.size());
       auto rf = s.rho_f;
       Kokkos::parallel_for(
           "kint::eri::rho_f", Range<>(0, int(rho.size())),
@@ -386,84 +414,106 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
   if (dmax_all == 0.0)
     return;
   double *Jp = J.data();
-  // each bra class on a stream of its own (its J blocks are its own), its
-  // buffers made before any launch so that no allocation waits on them
-  const auto &streams = eri_streams();
-  auto nseg_of = [&](const EriDevClass &bra, const EriDevClass &ket) {
-    return std::max(1,
-                    std::min({eri_dev_max_seg, ket.npairs, (65536 + bra.nprim - 1) / bra.nprim}));
+  const auto &streams = gpu_streams();
+  struct JItem {
+    size_t x, y;
+    bool use_f32;
+    double lo, hi;
+    int nseg;
   };
-  std::vector<Kokkos::View<double *, MemSpace>> waccs(dev.size()), wsegs(dev.size());
-  for (size_t x = 0; x < dev.size(); ++x) {
-    const auto &bra = dev[x];
-    if (!bra.npairs)
-      continue;
-    const int NHB = nherm(bra.la + bra.lb);
-    int most = 1;
-    for (const auto &ket : dev)
-      if (ket.npairs)
-        most = std::max(most, nseg_of(bra, ket));
-    waccs[x] = Kokkos::View<double *, MemSpace>("kint::eri::wacc", size_t(bra.nprim) * NHB);
-    wsegs[x] = Kokkos::View<double *, MemSpace>(
-        Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("kint::eri::wseg")),
-        size_t(bra.nprim) * most * NHB);
-  }
-  ExecSpace().fence();
-  for (size_t x = 0; x < dev.size(); ++x) {
-    const auto &bra = dev[x];
-    if (!bra.npairs)
-      continue;
-    const auto &space = streams[x % streams.size()];
-    const int NHB = nherm(bra.la + bra.lb), TS = eri_etab_size(bra.la, bra.lb);
-    auto wacc = waccs[x], wseg = wsegs[x];
-    for (size_t y = 0; y < dev.size(); ++y) {
-      const auto &ket = dev[y];
-      if (!ket.npairs)
+  std::vector<JItem> items;
+  std::vector<GpuTask> tasks;
+  // Unique unordered class pairs {c1, c2} (c1 >= c2), ordered with LAB >= LCD:
+  // each (bra_prim, ket_prim) evaluates hermite_coulomb ONCE and updates both
+  // wacc[x] and wacc[y] symmetrically.
+  for (size_t c1 = 0; c1 < dev.size(); ++c1)
+    for (size_t c2 = 0; c2 <= c1; ++c2) {
+      if (!dev[c1].npairs || !dev[c2].npairs)
         continue;
-      EriJArgs a{};
-      a.owner = im.j_owner[x].data();
-      a.kpo = ket.prim_off.data();
-      a.bQ = bra.Q.data();
-      a.kQ = ket.Q.data();
-      a.dmax = side[y].dmax.data();
-      a.dmax_all = dmax_all;
-      a.bprim = bra.prim.data();
-      a.kprim = ket.prim.data();
-      a.rho = side[y].rho.data();
-      a.bprim_f = bra.prim_f.data();
-      a.kprim_f = ket.prim_f.data();
-      a.rho_f = side[y].rho_f.data();
-      a.tuv = im.tuv.data();
-      a.boys = BoysTable::instance().data.data();
-      a.boys_f32 = BoysTable::instance().data_f32.data();
-      a.nket = ket.npairs;
-      a.nseg = nseg_of(bra, ket);
-      a.omega2 = im.omega2;
-      a.space = space;
-      a.wseg = wseg.data();
-      const int nseg = a.nseg;
-      auto run = [&](double lo, double hi, bool f) {
-        a.cut = lo;
-        a.cut_hi = hi;
-        eri_j_launch(a, bra.la + bra.lb, ket.la + ket.lb, bra.nprim, f);
-        Kokkos::parallel_for(
-            "kint::eri::wsum",
-            Range<Kokkos::IndexType<int64_t>>(space, 0, int64_t(bra.nprim) * NHB),
-            KOKKOS_LAMBDA(const int64_t i) {
-              const int64_t q = i / NHB, h = i % NHB;
-              double v = 0.0;
-              for (int sg = 0; sg < nseg; ++sg)
-                v += wseg((q * nseg + sg) * NHB + h);
-              wacc(i) += v;
-            });
+      size_t x = c1, y = c2;
+      if (dev[x].la + dev[x].lb < dev[y].la + dev[y].lb)
+        std::swap(x, y);
+      const auto &bra = dev[x], &ket = dev[y];
+      const int lab = bra.la + bra.lb, lcd = ket.la + ket.lb;
+      const int NHB = nherm(lab), NHC = nherm(lcd);
+      const double sym_factor = (x == y) ? 0.5 : 1.0;
+      const double lcost =
+          sym_factor * double(NHB) * double(NHC) * bra.profile.avg_prim * ket.profile.avg_prim;
+      const int team_w = (lab + lcd <= 2) ? 64 : 32;
+      const int nblk = (bra.nprim + team_w - 1) / team_w;
+      auto add_item = [&](double lo, double hi, bool use_f32) {
+        const double nq = estimate_quartets(bra.profile, ket.profile, lo, hi, dmax_all);
+        if (nq <= 0.0)
+          return;
+        const int surv_ket = std::max(1, std::min(ket.npairs, int(std::ceil(nq / bra.npairs))));
+        const int nseg =
+            std::max(1, std::min({eri_dev_max_seg, surv_ket, (2048 + nblk - 1) / nblk}));
+        const double cost = nq * lcost * (use_f32 ? 0.25 : 1.0);
+        tasks.push_back({int(items.size()), cost, 0});
+        items.push_back({x, y, use_f32, lo, hi, nseg});
       };
-      run(f32 ? cut32 : cut, 0.0, false);
+      add_item(f32 ? cut32 : cut, 0.0, false);
       if (f32)
-        run(cut, cut32, true);
+        add_item(cut, cut32, true);
     }
+  Laps laps;
+  const bool prof = laps.on();
+  const int ns = prof ? 1 : int(streams.size());
+  const auto sched = schedule_lpt(std::move(tasks), ns);
+  ExecSpace().fence();
+  for (const auto &t : sched) {
+    const auto &it = items[t.id];
+    const auto &bra = dev[it.x], &ket = dev[it.y];
+    EriJArgs a{};
+    a.owner = im.j_side[it.x].owner.data();
+    a.kpo = ket.prim_off.data();
+    a.bQ = bra.Q.data();
+    a.kQ = ket.Q.data();
+    a.bdmax = im.j_side[it.x].dmax.data();
+    a.dmax = im.j_side[it.y].dmax.data();
+    a.dmax_all = dmax_all;
+    a.bprim = bra.prim.data();
+    a.kprim = ket.prim.data();
+    a.brho = im.j_side[it.x].rho.data();
+    a.rho = im.j_side[it.y].rho.data();
+    a.bprim_f = bra.prim_f.data();
+    a.kprim_f = ket.prim_f.data();
+    a.brho_f = im.j_side[it.x].rho_f.data();
+    a.rho_f = im.j_side[it.y].rho_f.data();
+    a.tuv = im.tuv.data();
+    a.boys = BoysTable::instance().data.data();
+    a.boys_f32 = BoysTable::instance().data_f32.data();
+    a.nket = ket.npairs;
+    a.nseg = it.nseg;
+    a.same = (it.x == it.y);
+    a.cut = it.lo;
+    a.cut_hi = it.hi;
+    a.omega2 = im.omega2;
+    a.space = prof ? ExecSpace() : streams[t.stream];
+    a.wacc = im.j_side[it.x].wacc.data();
+    a.kwacc = im.j_side[it.y].wacc.data();
+    laps.skip();
+    eri_j_launch(a, bra.la + bra.lb, ket.la + ket.lb, bra.nprim, it.use_f32);
+    if (prof)
+      laps.lap("J (" + std::to_string(bra.la) + std::to_string(bra.lb) + "|" +
+               std::to_string(ket.la) + std::to_string(ket.lb) + (it.use_f32 ? " f32) " : ") ") +
+               std::to_string(bra.nprim) + " x " + std::to_string(ket.npairs) + " seg " +
+               std::to_string(it.nseg));
+  }
+  if (!prof)
+    fence_streams(streams, int(sched.size()));
+  laps.print("J kernels");
+  int fin = 0;
+  for (size_t x = 0; x < dev.size(); ++x) {
+    const auto &bra = dev[x];
+    if (!bra.npairs)
+      continue;
+    const auto &space = streams[fin++ % streams.size()];
+    const int NHB = nherm(bra.la + bra.lb), TS = eri_etab_size(bra.la, bra.lb);
     const int nfa = nbf_shell(bra.la, pure), nfb = nbf_shell(bra.lb, pure);
     auto po = bra.prim_off, sa = bra.sa, sb = bra.sb;
     auto tab = bra.etab;
+    auto wacc = im.j_side[x].wacc;
     Kokkos::parallel_for(
         "kint::eri::jfinish", Range<>(space, 0, bra.npairs * nfa * nfb),
         KOKKOS_LAMBDA(const int i) {
@@ -478,14 +528,15 @@ void eri_j_device(const ERIPlan::Impl &im, const Matrix &D, Matrix J, double cut
             Jp[b + size_t(n) * a] = v;
         });
   }
-  for (const auto &sp : streams)
-    sp.fence();
+  fence_streams(streams, fin);
 }
 
 void eri_k_launch(const EriKArgs &a, int lp, int lq, bool f32) {
   dispatch_l<2 * eri_max_l + 1>(lp, [&](auto LP) {
     dispatch_l<2 * eri_max_l + 1>(lq, [&](auto LQ) {
-      if constexpr (!dev_built(LP() / 2 + LP() % 2, 0, LQ() / 2 + LQ() % 2))
+      if constexpr (LP() < LQ())
+        throw std::logic_error("kint: eri_k_launch requires LP >= LQ");
+      else if constexpr (!dev_built(LP() / 2 + LP() % 2, 0, LQ() / 2 + LQ() % 2))
         throw std::runtime_error("kint: four-centre device class not compiled (KINT_DEV_MAX_L)");
       else if (f32)
         eri_k_dev<LP(), LQ(), float>(a);
@@ -496,15 +547,14 @@ void eri_k_launch(const EriKArgs &a, int lp, int lq, bool f32) {
 }
 
 // K_xy = sum_bd (xb|yd) D_bd, quartets with Q_xb Q_yd max|D_bd| below cut
-// skipped.
+// skipped. Exploits bra-ket class symmetry (x >= y only, LP >= LQ) and
+// LPT multi-stream scheduling across gpu_streams().
 void eri_k_device(const ERIPlan::Impl &im, const Matrix &D, Matrix K, double cut) {
   const bool pure = im.ao.pure();
   const double cut32 = im.fp32_jk;
   const bool f32 = cut32 > cut;
   ensure_dev_tables(im, f32);
   const auto &dev = im.dev;
-  // per class: its shells and each one's entries (pair, partner, first),
-  // cached lazily on im so repeated SCF calls pay zero setup or H2D/D2H copy
   if (im.k_side.empty()) {
     im.k_side.resize(dev.size());
     for (size_t c = 0; c < dev.size(); ++c) {
@@ -546,7 +596,6 @@ void eri_k_device(const ERIPlan::Impl &im, const Matrix &D, Matrix K, double cut
     }
   }
   const auto &side = im.k_side;
-  // max |D| over each shell pair, and row/global maxima for LinK early exit
   const int nsh = im.ao.nshells();
   if (im.k_dsh.extent(0) != size_t(nsh) * nsh) {
     im.k_dsh = Kokkos::View<double *, MemSpace>(
@@ -581,99 +630,114 @@ void eri_k_device(const ERIPlan::Impl &im, const Matrix &D, Matrix K, double cut
         },
         Kokkos::Max<double>(dsh_all));
   }
-  if (dsh_all == 0.0) {
-    Kokkos::deep_copy(K, 0.0);
+  Kokkos::deep_copy(K, 0.0);
+  if (dsh_all == 0.0)
     return;
-  }
-  // The class pairs' launches are small: they run on several streams at
-  // once, each stream into its own copy of K, the copies summed in order.
-  const auto &streams = eri_streams();
-  const int ns = int(streams.size());
-  const size_t nn = size_t(im.ao.nbf()) * im.ao.nbf();
-  if (im.k_streams_buf.extent(0) != ns * nn)
-    im.k_streams_buf = Kokkos::View<double *, MemSpace>(
-        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::eri::K_streams"), ns * nn);
-  auto Ks = im.k_streams_buf;
-  Kokkos::deep_copy(Ks, 0.0);
+  Kokkos::View<float *, MemSpace> Df;
+  if (f32)
+    Df = to_f32(D);
+
+  const auto &streams = gpu_streams();
+  Laps laps;
+  const bool prof = laps.on();
+  const int ns = prof ? 1 : int(streams.size());
+  struct KItem {
+    size_t x, y; // bra class x, ket class y, with LP >= LQ
+    bool use_f32;
+    double lo, hi;
+  };
+  std::vector<KItem> items;
+  std::vector<GpuTask> tasks;
+  // Unique unordered class pairs {c1, c2} (c1 >= c2), ordered with LP >= LQ so
+  // LQ is always the smaller angular momentum and zero dead blocks are launched.
+  for (size_t c1 = 0; c1 < dev.size(); ++c1)
+    for (size_t c2 = 0; c2 <= c1; ++c2) {
+      if (!dev[c1].npairs || !dev[c2].npairs)
+        continue;
+      size_t x = c1, y = c2;
+      if (dev[x].la + dev[x].lb < dev[y].la + dev[y].lb)
+        std::swap(x, y);
+      const auto &bra = dev[x], &ket = dev[y];
+      const int lp = bra.la + bra.lb, lq = ket.la + ket.lb;
+      const double sym_factor = (x == y) ? 0.5 : 1.0;
+      const double lcost = sym_factor * double(nherm(lp)) * double(nherm(lq)) *
+                           bra.profile.avg_prim * ket.profile.avg_prim;
+      auto add_item = [&](double lo, double hi, bool use_f32) {
+        const double nq = estimate_quartets(bra.profile, ket.profile, lo, hi, dsh_all);
+        if (nq <= 0.0)
+          return;
+        const double cost = nq * lcost * (use_f32 ? 0.25 : 1.0);
+        tasks.push_back({int(items.size()), cost, 0});
+        items.push_back({x, y, use_f32, lo, hi});
+      };
+      add_item(f32 ? cut32 : cut, 0.0, false);
+      if (f32)
+        add_item(cut, cut32, true);
+    }
+  const auto sched = schedule_lpt(std::move(tasks), ns);
   ExecSpace().fence();
   const auto &bd = im.ao.device();
-  Laps laps;
-  int launch = 0;
-  for (size_t x = 0; x < dev.size(); ++x)
-    for (size_t y = 0; y < dev.size(); ++y) {
-      const auto &bra = dev[x], &ket = dev[y];
-      if (!bra.npairs || !ket.npairs)
-        continue;
-      EriKArgs a{};
-      a.bsh = side[x].sh.data();
-      a.boff = side[x].off.data();
-      a.bent = side[x].ent.data();
-      a.ksh = side[y].sh.data();
-      a.koff = side[y].off.data();
-      a.kent = side[y].ent.data();
-      a.nshb = side[x].nsh;
-      a.nshk = side[y].nsh;
-      a.bpo = bra.prim_off.data();
-      a.kpo = ket.prim_off.data();
-      a.lsh = bd.l.data();
-      a.first_bf = bd.first_bf.data();
-      a.bQ = bra.Q.data();
-      a.kQ = ket.Q.data();
-      a.bprim = bra.prim.data();
-      a.kprim = ket.prim.data();
-      a.btab = bra.etab.data();
-      a.ktab = ket.etab.data();
-      a.bprim_f = bra.prim_f.data();
-      a.kprim_f = ket.prim_f.data();
-      a.btab_f = bra.etab_f.data();
-      a.ktab_f = ket.etab_f.data();
-      a.tsb = eri_etab_size(bra.la, bra.lb);
-      a.tsk = eri_etab_size(ket.la, ket.lb);
-      a.tuv = im.tuv.data();
-      a.boys = BoysTable::instance().data.data();
-      a.boys_f32 = BoysTable::instance().data_f32.data();
-      a.D = D.data();
-      a.dsh = dsh.data();
-      a.dsh_max = dsh_max.data();
-      a.dsh_all = dsh_all;
-      a.bmaxprim = side[x].maxprim;
-      a.kmaxprim = side[y].maxprim;
-      a.nfx_max = std::max(nbf_shell(bra.la, pure), nbf_shell(bra.lb, pure));
-      a.nfy_max = std::max(nbf_shell(ket.la, pure), nbf_shell(ket.lb, pure));
-      a.nfd_max = a.nfy_max;
-      a.smax = int(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
-      a.nsh = nsh;
-      a.space = streams[launch % ns];
-      a.K = Ks.data() + size_t(launch % ns) * nn;
-      ++launch;
-      a.nbf = im.ao.nbf();
-      a.pure = pure;
-      a.omega2 = im.omega2;
-      a.cut = f32 ? cut32 : cut;
-      a.cut_hi = 0.0;
-      eri_k_launch(a, bra.la + bra.lb, ket.la + ket.lb, false);
-      if (f32) {
-        a.cut = cut;
-        a.cut_hi = cut32;
-        eri_k_launch(a, bra.la + bra.lb, ket.la + ket.lb, true);
-      }
-      if (laps.on())
-        laps.lap("K (" + std::to_string(bra.la) + std::to_string(bra.lb) + "|" +
-                 std::to_string(ket.la) + std::to_string(ket.lb) + ") owners " +
-                 std::to_string(a.nshb) + " x " + std::to_string(a.nshk));
-    }
-  for (const auto &sp : streams)
-    sp.fence();
+  const int smax = int(Kokkos::TeamPolicy<ExecSpace>::scratch_size_max(0));
+  for (const auto &t : sched) {
+    const auto &it = items[t.id];
+    const auto &bra = dev[it.x], &ket = dev[it.y];
+    EriKArgs a{};
+    a.bsh = side[it.x].sh.data();
+    a.boff = side[it.x].off.data();
+    a.bent = side[it.x].ent.data();
+    a.ksh = side[it.y].sh.data();
+    a.koff = side[it.y].off.data();
+    a.kent = side[it.y].ent.data();
+    a.nshb = side[it.x].nsh;
+    a.nshk = side[it.y].nsh;
+    a.bpo = bra.prim_off.data();
+    a.kpo = ket.prim_off.data();
+    a.lsh = bd.l.data();
+    a.first_bf = bd.first_bf.data();
+    a.bQ = bra.Q.data();
+    a.kQ = ket.Q.data();
+    a.bprim = bra.prim.data();
+    a.kprim = ket.prim.data();
+    a.btab = bra.etab.data();
+    a.ktab = ket.etab.data();
+    a.bprim_f = bra.prim_f.data();
+    a.kprim_f = ket.prim_f.data();
+    a.btab_f = bra.etab_f.data();
+    a.ktab_f = ket.etab_f.data();
+    a.tsb = eri_etab_size(bra.la, bra.lb);
+    a.tsk = eri_etab_size(ket.la, ket.lb);
+    a.tuv = im.tuv.data();
+    a.boys = BoysTable::instance().data.data();
+    a.boys_f32 = BoysTable::instance().data_f32.data();
+    a.D = D.data();
+    a.Df = Df.data();
+    a.dsh = dsh.data();
+    a.dsh_max = dsh_max.data();
+    a.dsh_all = dsh_all;
+    a.bmaxprim = side[it.x].maxprim;
+    a.kmaxprim = side[it.y].maxprim;
+    a.nfx_max = std::max(nbf_shell(bra.la, pure), nbf_shell(bra.lb, pure));
+    a.nfy_max = std::max(nbf_shell(ket.la, pure), nbf_shell(ket.lb, pure));
+    a.nfd_max = a.nfy_max;
+    a.smax = smax;
+    a.nsh = nsh;
+    a.space = prof ? ExecSpace() : streams[t.stream];
+    a.K = K.data();
+    a.nbf = im.ao.nbf();
+    a.pure = pure;
+    a.omega2 = im.omega2;
+    a.cut = it.lo;
+    a.cut_hi = it.hi;
+    laps.skip();
+    eri_k_launch(a, bra.la + bra.lb, ket.la + ket.lb, it.use_f32);
+    if (prof)
+      laps.lap("K (" + std::to_string(bra.la) + std::to_string(bra.lb) + "|" +
+               std::to_string(ket.la) + std::to_string(ket.lb) + (it.use_f32 ? " f32) " : ") ") +
+               "owners " + std::to_string(a.nshb) + " x " + std::to_string(a.nshk));
+  }
+  if (!prof)
+    fence_streams(streams, int(sched.size()));
   laps.print("K kernels");
-  double *Kp = K.data();
-  Kokkos::parallel_for(
-      "kint::eri::k_sum", Range<Kokkos::IndexType<int64_t>>(0, int64_t(nn)),
-      KOKKOS_LAMBDA(const int64_t i) {
-        double v = 0.0;
-        for (int s = 0; s < ns; ++s)
-          v += Ks(s * nn + i);
-        Kp[i] = v;
-      });
 }
 
 } // namespace

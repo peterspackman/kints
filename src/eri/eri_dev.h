@@ -28,6 +28,7 @@
 // minus d/dA + d/dB of each quartet, written per quartet to its own slot
 // and summed over the bra pairs afterwards. A two-centre sum
 // sum_PQ G_PQ (P|Q) has (P s0| as bras too, every ordered pair visited.
+#include "core/gpu_schedule.h"
 #include <kint/core/indexing.h>
 #include <kint/eri.h>
 #include <memory>
@@ -37,6 +38,7 @@ namespace kint::detail {
 // One pair class on the device, pairs by Schwarz bound, largest first.
 struct EriDevClass {
   int la{0}, lb{0}, npairs{0}, nprim{0};
+  SchwarzProfile profile;
   Kokkos::View<int *, MemSpace> sa, sb, prim_off;
   Kokkos::View<double *, MemSpace> Q;
   Kokkos::View<double *, MemSpace> prim; // [nprim][14], as eri_data.h
@@ -90,27 +92,30 @@ struct EriDevArgs {
   // Gradient: per team d/dX (3), d/dA + d/dB (3), energy; Schwarz: per bra
   // pair max (ab|ab) in rows(i, 0)
   Kokkos::View<double *[8], Kokkos::LayoutRight, MemSpace> rows;
+  ExecSpace space{};
 };
 
 // The J-engine (kernels_4c_j_dev.h). Per ket primitive pair, the density in
 // Hermite space rho_tau = deg sum_cd E^cd_tau D_cd (deg 2 for c != d shells);
 // per bra primitive pair and ket segment, W_t of eri_dev.h's sum with rho in
-// place of the ket's E and Gamma; then J_ab = sum_t E^ab_t W_t per bra pair.
-// Every ordered class pair is visited and each bra pair owns its J block.
+// place of the ket's E and Gamma, atomically added into wacc; then
+// J_ab = sum_t E^ab_t W_t per bra pair.
 struct EriJArgs {
   const int *owner; // bra primitive pair -> bra pair
   const int *kpo;
-  const double *bQ, *kQ, *dmax; // dmax: per ket pair deg max |D_cd|
+  const double *bQ, *kQ, *bdmax, *dmax; // bdmax/dmax: per bra/ket pair deg max |D|
   double dmax_all;
-  const double *bprim, *kprim, *rho;
-  const float *bprim_f, *kprim_f, *rho_f;
+  const double *bprim, *kprim, *brho, *rho;
+  const float *bprim_f, *kprim_f, *brho_f, *rho_f;
   const int *tuv;
   const double *boys;
   const float *boys_f32;
   int nket, nseg;
-  double cut, cut_hi; // kets with Q_ab Q_cd dmax_cd in [cut, cut_hi) (cut_hi 0: no top)
+  bool same;
+  double cut, cut_hi; // pairs with Q_ab Q_cd max(bdmax, dmax) in [cut, cut_hi)
   double omega2;
-  double *wseg;    // [bra prim][nseg][nherm(LAB)]
+  double *wacc;    // [bra prim][nherm(LAB)], accumulated across ket classes & segments
+  double *kwacc;   // [ket prim][nherm(LCD)], updated symmetrically when !same or q < ip
   ExecSpace space; // the instance (stream) the launch runs on
 };
 
@@ -119,7 +124,7 @@ template <int LAB, int LCD, typename Real> void eri_j_dev(const EriJArgs &a, int
 // Exchange (kernels_4c_k_dev.h), K_xy = sum_bd (xb|yd) D_bd for a symmetric
 // D. Per class, the shells of its pairs (bsh, ksh) and for each the entries
 // (pair, partner shell, whether the shell is the pair's first) at
-// boff/koff; a team per owner block (x, y), x >= y, writes K_xy and K_yx.
+// boff/koff; a team per owner block (x, y) writes K_xy and K_yx.
 struct EriKArgs {
   const int *bsh, *boff, *bent, *ksh, *koff, *kent;
   int nshb, nshk;
@@ -132,6 +137,7 @@ struct EriKArgs {
   const double *boys;
   const float *boys_f32;
   const double *D;
+  const float *Df;
   const double *dsh;     // max |D| over each shell pair, [b nsh + d]
   const double *dsh_max; // max_d dsh[b, d] per shell b
   double dsh_all;        // global max |D|

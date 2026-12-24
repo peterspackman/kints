@@ -30,8 +30,13 @@ struct ERIPlan::Impl {
     int nsh{0}, maxprim{0};
   };
   mutable std::vector<KSide> k_side;
-  mutable Kokkos::View<double *, MemSpace> k_dsh, k_dsh_max, k_streams_buf;
-  mutable std::vector<Kokkos::View<int *, MemSpace>> j_owner;
+  mutable Kokkos::View<double *, MemSpace> k_dsh, k_dsh_max;
+  struct JSide {
+    Kokkos::View<int *, MemSpace> owner;
+    Kokkos::View<double *, MemSpace> rho, dmax, wacc;
+    Kokkos::View<float *, MemSpace> rho_f;
+  };
+  mutable std::vector<JSide> j_side;
   Kokkos::View<int *, MemSpace> tuv; // device builds: Hermite (t, u, v) by index
   double qmax{0.0};
   size_t npairs{0};

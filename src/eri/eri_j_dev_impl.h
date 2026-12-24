@@ -7,9 +7,10 @@ namespace kint::detail {
 template <int LAB, int LCD, typename Real> void eri_j_dev(const EriJArgs &a, int nbra_prim) {
   if (nbra_prim == 0 || a.nket == 0)
     return;
-  Kokkos::parallel_for("kint::eri::j",
-                       Range<Kokkos::IndexType<int64_t>>(a.space, 0, int64_t(nbra_prim) * a.nseg),
-                       EriJDevKernel<LAB, LCD, Real>{a});
+  using K = EriJDevKernel<LAB, LCD, Real>;
+  const int nblk = (nbra_prim + K::TEAM - 1) / K::TEAM;
+  Kokkos::parallel_for("kint::eri::j", Teams<K::TEAM>(a.space, nblk * a.nseg, K::TEAM),
+                       K{a, nbra_prim});
 }
 
 } // namespace kint::detail

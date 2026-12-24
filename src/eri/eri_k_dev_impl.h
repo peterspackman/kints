@@ -15,9 +15,8 @@ template <int LP, int LQ, typename Real> void eri_k_dev(const EriKArgs &a) {
     // Small class pairs (e.g. (22|22), (21|22), (11|11)) have far fewer owner
     // blocks than SMs: split each owner block across nseg teams and reduce
     // with one atomic_add per output element at the end.
-    const int eff = same ? nblk : (nblk + 1) / 2;
-    if (eff < 1024)
-      nseg = std::clamp(1024 / std::max(1, eff), 1, 16);
+    if (nblk < 1024)
+      nseg = std::clamp(1024 / std::max(1, nblk), 1, 16);
   }
   auto run = [&](auto kern) {
     using K = decltype(kern);
@@ -26,9 +25,10 @@ template <int LP, int LQ, typename Real> void eri_k_dev(const EriKArgs &a) {
                              .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes(a))),
                          kern);
   };
-  // the smallest classes' pairs of pairs are too small to share among a
-  // team's threads
-  if constexpr (LP + LQ <= 2)
+  // Thread-per-primitive-quartet kernel with streaming h (zero W[NHB*NYD]
+  // storage, zero stack spills) for LP + LQ <= 3 (LP >= LQ guaranteed);
+  // team-shared batched kernel for LP + LQ >= 4 (also zero stack spills).
+  if constexpr (LP + LQ <= 3 && LP >= LQ)
     run(EriKThreadKernel<LP, LQ, Real>{a, nseg, same});
   else
     run(EriKDevKernel<LP, LQ, Real>{a, nseg, same});

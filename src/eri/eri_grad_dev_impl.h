@@ -26,7 +26,7 @@ template <int LA, int LB, int LC, int LD, typename Real> int eri_grad_dev(EriDev
   }
   Kokkos::parallel_for(
       "kint::eri::dev",
-      Teams<K::TEAM>(a.nbra * a.nseg, K::TEAM)
+      Teams<K::TEAM>(a.space, a.nbra * a.nseg, K::TEAM)
           .set_scratch_size(K::LEVEL1 ? 1 : 0, Kokkos::PerTeam(K::scratch_bytes())),
       K{a});
   return a.nseg;

@@ -4,6 +4,7 @@
 #include "core/hermite_coulomb.h"
 #include "core/kernels_common.h"
 #include "eri/eri_dev.h"
+#include <type_traits>
 
 namespace kint::detail {
 
@@ -33,30 +34,73 @@ KINT_FN void decode_owner(const EriKArgs &k, bool same, int blk, int &ix, int &i
   }
 }
 
-// Small classes (LP + LQ <= 2): a team per owner block, its threads
-// splitting the pairs of pairs, each with its own W (the same sums as
-// EriKDevKernel's), the team's sum in a fixed order at the end.
+// Fast block-wide compaction of surviving (e, f) pairs into ce/cf.
+// On CUDA with TEAM=64 (2 warps), uses __syncthreads_or (single hardware op
+// skipping empty chunks with zero shared-memory traffic) + __ballot_sync.
+template <int TEAM, typename Team>
+KINT_FN int compact_ef_chunk(const Team &team, int r, int nch, bool on, int e, int f, int *ce,
+                             int *cf, int *wcnt, int nfill) {
+#if defined(__CUDA_ARCH__)
+  if constexpr (TEAM == 64) {
+    (void)nch;
+    if (!__syncthreads_or(on ? 1 : 0))
+      return 0;
+    const unsigned mask = __ballot_sync(0xffffffffu, on);
+    const int warp = r >> 5, lane = r & 31;
+    if (lane == 0)
+      wcnt[warp] = __popc(mask);
+    team.team_barrier();
+    const int c0 = wcnt[0], tot = c0 + wcnt[1];
+    if (on) {
+      const int pos = nfill + (warp ? c0 : 0) + __popc(mask & ((1u << lane) - 1u));
+      ce[pos] = e;
+      cf[pos] = f;
+    }
+    return tot;
+  }
+#endif
+  (void)r;
+  (void)wcnt;
+  int nadd = 0;
+  Kokkos::parallel_scan(
+      Kokkos::TeamThreadRange(team, nch),
+      [&](const int idx, int &acc, const bool final) {
+        (void)idx;
+        if (final && on) {
+          ce[nfill + acc] = e;
+          cf[nfill + acc] = f;
+        }
+        acc += on;
+      },
+      nadd);
+  return nadd;
+}
+
+// Small and medium classes (LP + LQ <= 3, LP >= LQ): a team per owner block.
+// Streams over h = 0..NHB-1 so Wh holds only NYD (1..3) scalars instead of
+// NHB*NYD, keeping R, Wh, and Kacc 100% in registers with zero local stack.
+// Uses hardware ballot screening, persistent survivor buffering across rows,
+// and flattened primitive-quartet dispatch across all TEAM threads.
 template <int LP, int LQ, typename Real> struct EriKThreadKernel {
   static constexpr bool F32 = std::is_same_v<Real, float>;
+  using Acc = std::conditional_t<F32, float, double>;
   static constexpr int PS = F32 ? 18 : 14;
   static constexpr int L = LP + LQ, NHB = nherm(LP), NHC = nherm(LQ), NHR = nherm(L);
   static constexpr int NFX = ncart(LP < 4 ? LP : 4), NFY = ncart(LQ < 4 ? LQ : 4);
-  static constexpr int TEAM = device_build ? 64 : 1, CHUNK = 32, PTILE = 256;
-  // Exact ket-side function-pair count when LQ <= 1 (1 for (0,0), 3 for (1,0)),
-  // else upper bound 9 for (1,1)/(2,0) so W stays small and register-resident.
-  static constexpr int NYD = LQ == 0 ? 1 : LQ == 1 ? 3 : 9;
-  static constexpr int NW = NHB * NYD;
+  static constexpr int NACC = NFX * NFY;
+  static constexpr int TEAM = device_build ? 64 : 1, BUF = 256, FLUSH_AT = 128;
+  static constexpr int CHUNK = NACC > 32 ? NACC : 32;
   EriKArgs k;
   int nseg{1};
   bool same{false};
 
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
-  using Scratch = Kokkos::View<double *, typename ExecSpace::scratch_memory_space,
-                               Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
   static size_t scratch_bytes(const EriKArgs &) {
-    const size_t red = Scratch::shmem_size(size_t(TEAM) * CHUNK);
-    const size_t lst = size_t(PTILE) * sizeof(int) + 64;
-    return red > lst ? red : lst;
+    const size_t kblk_b = F32 ? ((size_t(NACC) * sizeof(double) + 15) & ~size_t(15)) : 0;
+    const size_t red_b = size_t(TEAM) * CHUNK * sizeof(Acc);
+    const size_t lst_b = size_t(3 * BUF + 2) * sizeof(int);
+    const size_t body_b = F32 ? (red_b + lst_b + 32) : ((red_b > lst_b ? red_b : lst_b) + 32);
+    return kblk_b + body_b + 64;
   }
 
   KINT_FN const Real *bp() const {
@@ -82,348 +126,475 @@ template <int LP, int LQ, typename Real> struct EriKThreadKernel {
       return k.ktab_f;
     else
       return k.ktab;
+  }
+  KINT_FN Real dval(int row, int col) const {
+    if constexpr (F32)
+      return k.Df[row + size_t(k.nbf) * col];
+    else
+      return k.D[row + size_t(k.nbf) * col];
+  }
+
+  // Evaluate one primitive quartet (qa, qc) of shell-pair entry (ep, eq) into Kacc.
+  KOKKOS_FORCEINLINE_FUNCTION void eval_prim_quartet(const int *ep, const int *eq, int qa, int qc,
+                                                     int nfx, int nfy, Acc *Kacc) const {
+    (void)nfy;
+    const int b = ep[1], d = eq[1];
+    const bool xfirst = ep[2], yfirst = eq[2];
+    const int nfb = nbf_shell(k.lsh[b], k.pure), nfd = nbf_shell(k.lsh[d], k.pure);
+    (void)nfd;
+    const int fb = k.first_bf[b], fd = k.first_bf[d];
+    const int sx = xfirst ? nfb : 1, sbs = xfirst ? 1 : nfx;
+    (void)sx;
+    (void)sbs;
+    const Real *pa = bp() + PS * size_t(qa);
+    const Real *pc = kp() + PS * size_t(qc);
+    const Real *Eb = bt() + size_t(qa) * k.tsb;
+    const Real *Ec = ktb() + size_t(qc) * k.tsk;
+    const Real pe = pa[0], qe = pc[0];
+    Real pq[3];
+    for (int dd = 0; dd < 3; ++dd)
+      pq[dd] = pc[1 + dd] - pa[1 + dd];
+    if constexpr (F32)
+      for (int dd = 0; dd < 3; ++dd)
+        pq[dd] += pc[14 + dd] - pa[14 + dd];
+    Real R[NHR];
+    Real inv_pq, rs;
+    if constexpr (F32) {
+      rs = fast_rsqrt(pe + qe);
+      inv_pq = rs * rs;
+      hermite_coulomb<L, Real>(k.boys_f32, pe * qe * inv_pq, pq[0], pq[1], pq[2], R, k.omega2);
+    } else {
+      inv_pq = Real(1) / (pe + qe);
+      rs = Kokkos::sqrt(inv_pq);
+      hermite_coulomb<L, Real>(k.boys, pe * qe * inv_pq, pq[0], pq[1], pq[2], R, k.omega2);
+    }
+    const Real pref = Real(two_pi_5_2) * pa[4] * pc[4] * rs;
+
+    // Stream over bra Hermite index h = 0..NHB-1: Wh holds only 1..3 scalars!
+    // Uses pure Acc (float on F32, double on FP64) to avoid 1:64 FP64 DADD in F32 pass.
+    if constexpr (LQ == 0) {
+      const Real ec0 = Ec[0];
+      static_for<NHB>([&](auto H) {
+        constexpr int h = H();
+        constexpr auto pt = hermite_powers(h);
+        const Real ph = ((pt.x + pt.y + pt.z) & 1) ? -pref : pref;
+        const Real wh = ph * R[h] * ec0;
+        if constexpr (LP == 0) {
+          Kacc[0] += Acc(Eb[0] * dval(fb, fd) * wh);
+        } else if constexpr (LP == 1) {
+          if (xfirst) {
+            const Real dv = dval(fb, fd) * wh;
+            static_for<3>([&](auto II) {
+              constexpr int i = II();
+              Kacc[i] += Acc(Eb[i * NHB + h] * dv);
+            });
+          } else {
+            Real a = Real(0);
+            static_for<3>([&](auto JJ) {
+              constexpr int j = JJ();
+              a += Eb[j * NHB + h] * dval(fb + j, fd);
+            });
+            Kacc[0] += Acc(a * wh);
+          }
+        } else {
+          // LP = 2, 3; LQ = 0
+          static_for<NFX>([&](auto II) {
+            constexpr int i = II();
+            if (i < nfx) {
+              Real a = Real(0);
+              for (int j = 0; j < nfb; ++j)
+                a += Eb[(i * sx + j * sbs) * NHB + h] * dval(fb + j, fd);
+              Kacc[i] += Acc(a * wh);
+            }
+          });
+        }
+      });
+    } else {
+      // LQ == 1 (LP in {1, 2}): NHC = 4, NYD = 3; either (nfy=3, nfd=1) or (nfy=1, nfd=3)
+      if (yfirst) {
+        static_for<NHB>([&](auto H) {
+          constexpr int h = H();
+          constexpr auto pt = hermite_powers(h);
+          const Real ph = ((pt.x + pt.y + pt.z) & 1) ? -pref : pref;
+          Real w0 = Real(0), w1 = Real(0), w2 = Real(0);
+          static_for<NHC>([&](auto HC) {
+            constexpr int hc = HC();
+            constexpr auto pw = hermite_powers(hc);
+            constexpr int ridx = hermite_index(pt.x + pw.x, pt.y + pw.y, pt.z + pw.z);
+            const Real r = ph * R[ridx];
+            w0 += r * Ec[0 * NHC + hc];
+            w1 += r * Ec[1 * NHC + hc];
+            w2 += r * Ec[2 * NHC + hc];
+          });
+          if constexpr (LP == 1) {
+            if (xfirst) {
+              const Real dv = dval(fb, fd);
+              static_for<3>([&](auto II) {
+                constexpr int i = II();
+                const Real a = Eb[i * NHB + h] * dv;
+                Kacc[i * NFY + 0] += Acc(a * w0);
+                Kacc[i * NFY + 1] += Acc(a * w1);
+                Kacc[i * NFY + 2] += Acc(a * w2);
+              });
+            } else {
+              Real a = Real(0);
+              static_for<3>([&](auto JJ) {
+                constexpr int j = JJ();
+                a += Eb[j * NHB + h] * dval(fb + j, fd);
+              });
+              Kacc[0] += Acc(a * w0);
+              Kacc[1] += Acc(a * w1);
+              Kacc[2] += Acc(a * w2);
+            }
+          } else {
+            // LP = 2, LQ = 1, yfirst (nfy=3, nfd=1)
+            static_for<NFX>([&](auto II) {
+              constexpr int i = II();
+              if (i < nfx) {
+                Real a = Real(0);
+                for (int j = 0; j < nfb; ++j)
+                  a += Eb[(i * sx + j * sbs) * NHB + h] * dval(fb + j, fd);
+                Kacc[i * NFY + 0] += Acc(a * w0);
+                Kacc[i * NFY + 1] += Acc(a * w1);
+                Kacc[i * NFY + 2] += Acc(a * w2);
+              }
+            });
+          }
+        });
+      } else {
+        // !yfirst: nfy = 1, nfd = 3. Factor dw[j] = sum_l D(fb+j, fd+l) * Wh[l]!
+        static_for<NHB>([&](auto H) {
+          constexpr int h = H();
+          constexpr auto pt = hermite_powers(h);
+          const Real ph = ((pt.x + pt.y + pt.z) & 1) ? -pref : pref;
+          Real w0 = Real(0), w1 = Real(0), w2 = Real(0);
+          static_for<NHC>([&](auto HC) {
+            constexpr int hc = HC();
+            constexpr auto pw = hermite_powers(hc);
+            constexpr int ridx = hermite_index(pt.x + pw.x, pt.y + pw.y, pt.z + pw.z);
+            const Real r = ph * R[ridx];
+            w0 += r * Ec[0 * NHC + hc];
+            w1 += r * Ec[1 * NHC + hc];
+            w2 += r * Ec[2 * NHC + hc];
+          });
+          if constexpr (LP == 1) {
+            if (xfirst) {
+              const Real dw = dval(fb, fd + 0) * w0 + dval(fb, fd + 1) * w1 + dval(fb, fd + 2) * w2;
+              static_for<3>([&](auto II) {
+                constexpr int i = II();
+                Kacc[i * NFY] += Acc(Eb[i * NHB + h] * dw);
+              });
+            } else {
+              Real acc0 = Real(0);
+              static_for<3>([&](auto JJ) {
+                constexpr int j = JJ();
+                const Real dw = dval(fb + j, fd + 0) * w0 + dval(fb + j, fd + 1) * w1 +
+                                dval(fb + j, fd + 2) * w2;
+                acc0 += Eb[j * NHB + h] * dw;
+              });
+              Kacc[0] += Acc(acc0);
+            }
+          } else {
+            // LP = 2, LQ = 1, !yfirst (nfy=1, nfd=3)
+            for (int j = 0; j < nfb; ++j) {
+              const Real dw = dval(fb + j, fd + 0) * w0 + dval(fb + j, fd + 1) * w1 +
+                              dval(fb + j, fd + 2) * w2;
+              static_for<NFX>([&](auto II) {
+                constexpr int i = II();
+                if (i < nfx)
+                  Kacc[i * NFY] += Acc(Eb[(i * sx + j * sbs) * NHB + h] * dw);
+              });
+            }
+          }
+        });
+      }
+    }
   }
 
   KINT_FN void operator()(const Team &team) const {
     const int blk = team.league_rank() / nseg, seg = team.league_rank() % nseg;
     int ix, iy;
     decode_owner(k, same, blk, ix, iy);
-    const int x = k.bsh[ix], y = k.ksh[iy];
-    if (x < y)
-      return;
-    const int nfx = nbf_shell(k.lsh[x], k.pure), nfy = nbf_shell(k.lsh[y], k.pure);
     const int e0 = k.boff[ix], ne_all = k.boff[ix + 1] - e0;
     const int f0 = k.koff[iy], nf_all = k.koff[iy + 1] - f0;
-    // Entries are sorted by Q descending: trim tails that can never pass cut.
-    const double bq0 = ne_all > 0 ? k.bQ[k.bent[3 * size_t(e0)]] : 0.0;
-    const double kq0 = nf_all > 0 ? k.kQ[k.kent[3 * size_t(f0)]] : 0.0;
+    if (ne_all == 0 || nf_all == 0)
+      return;
+    const double bq0 = k.bQ[k.bent[3 * size_t(e0)]];
+    const double kq0 = k.kQ[k.kent[3 * size_t(f0)]];
+    if (k.cut > 0.0 && bq0 * kq0 * k.dsh_all < k.cut)
+      return;
     int ne = ne_all, nf = nf_all;
     if (k.cut > 0.0 && k.dsh_all > 0.0) {
       const double bneed = k.cut / (kq0 * k.dsh_all);
-      int lo = 0, hi = ne_all;
-      while (lo < hi) {
-        const int m = (lo + hi) / 2;
-        if (k.bQ[k.bent[3 * size_t(e0 + m)]] >= bneed)
-          lo = m + 1;
-        else
-          hi = m;
+      if (k.bQ[k.bent[3 * size_t(e0 + ne_all - 1)]] < bneed) {
+        int lo = 0, hi = ne_all;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (k.bQ[k.bent[3 * size_t(e0 + m)]] >= bneed)
+            lo = m + 1;
+          else
+            hi = m;
+        }
+        ne = lo;
       }
-      ne = lo;
       const double kneed = k.cut / (bq0 * k.dsh_all);
-      lo = 0, hi = nf_all;
-      while (lo < hi) {
-        const int m = (lo + hi) / 2;
-        if (k.kQ[k.kent[3 * size_t(f0 + m)]] >= kneed)
-          lo = m + 1;
-        else
-          hi = m;
+      if (k.kQ[k.kent[3 * size_t(f0 + nf_all - 1)]] < kneed) {
+        int lo = 0, hi = nf_all;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (k.kQ[k.kent[3 * size_t(f0 + m)]] >= kneed)
+            lo = m + 1;
+          else
+            hi = m;
+        }
+        nf = lo;
       }
-      nf = lo;
     }
+    if (ne == 0 || nf == 0)
+      return;
+    const int x = k.bsh[ix], y = k.ksh[iy];
+    const int nfx = nbf_shell(k.lsh[x], k.pure), nfy = nbf_shell(k.lsh[y], k.pure);
     const size_t n = size_t(k.nbf);
-    double Kacc[NFX * NFY] = {};
-    // Overlay the compaction list onto the reduction scratch buffer.
-    Scratch sm(team.team_scratch(0), size_t(TEAM) * CHUNK);
-    int *clist = reinterpret_cast<int *>(sm.data());
-    const int ntot = ne * nf;
-    for (int t0 = seg * int(PTILE); t0 < ntot; t0 += nseg * int(PTILE)) {
-      const int nt_tile = Kokkos::min(int(PTILE), ntot - t0);
-      int nkeep = 0;
-      Kokkos::parallel_scan(
-          Kokkos::TeamThreadRange(team, nt_tile),
-          [&](const int idx, int &acc, const bool final) {
-            const int c = t0 + idx;
-            const int *ep = k.bent + 3 * size_t(e0 + c / nf);
-            const int *eq = k.kent + 3 * size_t(f0 + c % nf);
-            const double bnd = k.bQ[ep[0]] * k.kQ[eq[0]] * k.dsh[size_t(ep[1]) * k.nsh + eq[1]];
-            const bool on = bnd >= k.cut && (k.cut_hi <= 0.0 || bnd < k.cut_hi);
-            if (final && on)
-              clist[acc] = c;
-            acc += on;
-          },
-          nkeep);
+    const int r = team.team_rank(), nt = team.team_size();
+
+    double *Kblk = nullptr;
+    if constexpr (F32) {
+      Kblk = static_cast<double *>(team.team_scratch(0).get_shmem(sizeof(double) * NACC));
+      for (int c = r; c < nfx * nfy; c += nt)
+        Kblk[c] = 0.0;
+    }
+    Acc *sm_red = nullptr;
+    int *ce = nullptr, *cf = nullptr, *cslot = nullptr;
+    if constexpr (F32) {
+      sm_red = static_cast<Acc *>(team.team_scratch(0).get_shmem(sizeof(Acc) * TEAM * CHUNK));
+      ce = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * BUF));
+      cf = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * BUF));
+      cslot = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * (BUF + 1)));
+    } else {
+      const size_t red_b = size_t(TEAM) * CHUNK * sizeof(Acc);
+      const size_t lst_b = size_t(3 * BUF + 2) * sizeof(int);
+      void *raw = team.team_scratch(0).get_shmem(red_b > lst_b ? red_b : lst_b);
+      sm_red = static_cast<Acc *>(raw);
+      ce = static_cast<int *>(raw);
+      cf = ce + BUF;
+      cslot = cf + BUF;
+    }
+    int *wcnt = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * 2));
+    if constexpr (F32)
       team.team_barrier();
-      for (int idx = team.team_rank(); idx < nkeep; idx += team.team_size()) {
-        const int c = clist[idx];
-        const int *ep = k.bent + 3 * size_t(e0 + c / nf), *eq = k.kent + 3 * size_t(f0 + c % nf);
-        const int p = ep[0], b = ep[1], q = eq[0], d = eq[1];
-        const bool xfirst = ep[2], yfirst = eq[2];
-        const int nfb = nbf_shell(k.lsh[b], k.pure), nfd = nbf_shell(k.lsh[d], k.pure);
-        const int fb = k.first_bf[b], fd = k.first_bf[d];
-        // E^xb_t(i, j) at bt()[qa TSB + (i sx + j sb) NHB + t]
-        const int sx = xfirst ? nfb : 1, sbs = xfirst ? 1 : nfx;
-        (void)sx;
-        (void)sbs;
-        for (int qa = k.bpo[p]; qa < k.bpo[p + 1]; ++qa) {
-          const Real *pa = bp() + PS * size_t(qa);
-          const Real *Eb = bt() + size_t(qa) * k.tsb;
-          Real W[NW] = {};
-          for (int qc = k.kpo[q]; qc < k.kpo[q + 1]; ++qc) {
-            const Real *pc = kp() + PS * size_t(qc);
-            const Real *Ec = ktb() + size_t(qc) * k.tsk;
-            const Real pe = pa[0], qe = pc[0];
-            Real pq[3];
-            for (int dd = 0; dd < 3; ++dd)
-              pq[dd] = pc[1 + dd] - pa[1 + dd];
-            if constexpr (F32)
-              for (int dd = 0; dd < 3; ++dd)
-                pq[dd] += pc[14 + dd] - pa[14 + dd];
-            Real R[NHR];
-            Real inv_pq, rs;
-            if constexpr (F32) {
-              rs = fast_rsqrt(pe + qe);
-              inv_pq = rs * rs;
-              hermite_coulomb<L, Real>(k.boys_f32, pe * qe * inv_pq, pq[0], pq[1], pq[2], R,
-                                       k.omega2);
-            } else {
-              inv_pq = Real(1) / (pe + qe);
-              rs = Kokkos::sqrt(inv_pq);
-              hermite_coulomb<L, Real>(k.boys, pe * qe * inv_pq, pq[0], pq[1], pq[2], R, k.omega2);
-            }
-            const Real pref = Real(two_pi_5_2) * pa[4] * pc[4] * rs;
-            static_for<NHB>([&](auto H) {
-              constexpr int h = H();
-              constexpr auto pt = hermite_powers(h);
-              const Real ph = ((pt.x + pt.y + pt.z) & 1) ? -pref : pref;
-              static_for<NHC>([&](auto HC) {
-                constexpr int hc = HC();
-                constexpr auto pw = hermite_powers(hc);
-                constexpr int ridx = hermite_index(pt.x + pw.x, pt.y + pw.y, pt.z + pw.z);
-                const Real r = ph * R[ridx];
-                if constexpr (LQ <= 1) {
-                  // m = kk * sy + l * sds covers [0, NYD) in Ec memory order;
-                  // compile-time indexing keeps W 100% in registers (0 spills).
-                  static_for<NYD>([&](auto M) {
-                    constexpr int m = M();
-                    W[h * NYD + m] += r * Ec[m * NHC + hc];
-                  });
-                } else {
-                  const int nyd = nfy * nfd;
-                  static_for<NYD>([&](auto M) {
-                    constexpr int m = M();
-                    if (m < nyd)
-                      W[h * NYD + m] += r * Ec[m * NHC + hc];
-                  });
-                }
-              });
-            });
+
+    Acc Kacc[NACC] = {};
+
+    const double kq_last = k.kQ[k.kent[3 * size_t(f0 + nf - 1)]];
+    int nfill = 0;
+    int e = seg, fbase = 0, nf_e = 0;
+    bool row_open = false;
+    double bqp = 0.0;
+    const double *drow = nullptr;
+    while (true) {
+      // Fill survivor buffer until full (>= FLUSH_AT or cannot fit next chunk) or done.
+      while (e < ne) {
+        if (!row_open) {
+          const int *ep = k.bent + 3 * size_t(e0 + e);
+          const int p = ep[0], b = ep[1];
+          bqp = k.bQ[p];
+          const double dmb = k.dsh_max[b];
+          if (bqp * kq0 * dmb < k.cut) {
+            e += nseg;
+            continue;
           }
-          if constexpr (LP <= 1 && LQ <= 1) {
-            // For LP <= 1, LQ <= 1 the shell sizes are fixed by (xfirst, yfirst):
-            // static_for over all loops keeps both W and Kacc in registers.
-            auto contract_fixed = [&](auto NX, auto NB, auto NY, auto ND, auto XF, auto YF) {
-              constexpr int nx = NX(), nb = NB(), ny = NY(), nd = ND();
-              constexpr int sx_c = XF() ? nb : 1, sb_c = XF() ? 1 : nx;
-              constexpr int sy_c = YF() ? nd : 1, sd_c = YF() ? 1 : ny;
-              static_for<NHB>([&](auto H) {
-                constexpr int h = H();
-                static_for<nd>([&](auto LL) {
-                  constexpr int l = LL();
-                  static_for<nx>([&](auto II) {
-                    constexpr int i = II();
-                    Real a = Real(0);
-                    static_for<nb>([&](auto JJ) {
-                      constexpr int j = JJ();
-                      a += Eb[(i * sx_c + j * sb_c) * NHB + h] *
-                           Real(k.D[(fb + j) + n * (fd + l)]);
-                    });
-                    static_for<ny>([&](auto KK) {
-                      constexpr int kk = KK();
-                      Kacc[i * NFY + kk] += double(a * W[h * NYD + kk * sy_c + l * sd_c]);
-                    });
-                  });
-                });
-              });
-            };
-            if constexpr (LP == 0 && LQ == 0) {
-              contract_fixed(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
-                             std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
-                             std::true_type{}, std::true_type{});
-            } else if constexpr (LP == 1 && LQ == 0) {
-              if (xfirst)
-                contract_fixed(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{},
-                               std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
-                               std::true_type{}, std::true_type{});
+          nf_e = nf;
+          if (nf > TEAM && k.cut > 0.0 && bqp * kq_last * dmb < k.cut) {
+            const double need = k.cut / (bqp * dmb);
+            int lo = 0, hi = nf;
+            while (lo < hi) {
+              const int m = (lo + hi) >> 1;
+              if (k.kQ[k.kent[3 * size_t(f0 + m)]] >= need)
+                lo = m + 1;
               else
-                contract_fixed(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{},
-                               std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
-                               std::false_type{}, std::true_type{});
-            } else if constexpr (LP == 0 && LQ == 1) {
-              if (yfirst)
-                contract_fixed(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
-                               std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{},
-                               std::true_type{}, std::true_type{});
-              else
-                contract_fixed(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
-                               std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{},
-                               std::true_type{}, std::false_type{});
-            } else {
-              // LP == 1 && LQ == 1
-              if (xfirst && yfirst)
-                contract_fixed(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{},
-                               std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{},
-                               std::true_type{}, std::true_type{});
-              else if (xfirst)
-                contract_fixed(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{},
-                               std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{},
-                               std::true_type{}, std::false_type{});
-              else if (yfirst)
-                contract_fixed(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{},
-                               std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{},
-                               std::false_type{}, std::true_type{});
-              else
-                contract_fixed(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{},
-                               std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{},
-                               std::false_type{}, std::false_type{});
+                hi = m;
             }
-          } else if constexpr (LQ == 0) {
-            // LP == 2, LQ == 0: nfy = nfd = 1; static_for keeps W[10] and Kacc[6] in registers.
-            static_for<NHB>([&](auto H) {
-              constexpr int h = H();
-              const Real wh = W[h];
-              static_for<NFX>([&](auto II) {
-                constexpr int i = II();
-                if (i < nfx) {
-                  Real a = Real(0);
-                  for (int j = 0; j < nfb; ++j)
-                    a += Eb[(i * sx + j * sbs) * NHB + h] * Real(k.D[(fb + j) + n * fd]);
-                  Kacc[i] += double(a * wh);
-                }
-              });
-            });
-          } else {
-            // LP == 0, LQ == 2: NHB = nfx = nfb = 1; ket is (1,1) (3x3) or (2,0) (nfy x 1 / 1 x nfd).
-            // Static indexing of W[9] and Kacc[6] eliminates all local-memory spills.
-            const Real eb0 = Eb[0];
-            if (nfd == 1) {
-              const Real a = eb0 * Real(k.D[fb + n * fd]);
-              static_for<NFY>([&](auto KK) {
-                constexpr int kk = KK();
-                if (kk < nfy)
-                  Kacc[kk] += double(a * W[kk]);
-              });
-            } else if (nfy == 1) {
-              Real acc0 = Real(0);
-              static_for<NFY>([&](auto LL) {
-                constexpr int l = LL();
-                if (l < nfd)
-                  acc0 += eb0 * Real(k.D[fb + n * (fd + l)]) * W[l];
-              });
-              Kacc[0] += double(acc0);
-            } else if (yfirst) {
-              // (1,1) ket with yfirst: nfy = 3, nfd = 3, sy = 3, sds = 1
-              static_for<3>([&](auto LL) {
-                constexpr int l = LL();
-                const Real a = eb0 * Real(k.D[fb + n * (fd + l)]);
-                static_for<3>([&](auto KK) {
-                  constexpr int kk = KK();
-                  Kacc[kk] += double(a * W[kk * 3 + l]);
-                });
-              });
-            } else {
-              // (1,1) ket with !yfirst: nfy = 3, nfd = 3, sy = 1, sds = 3
-              static_for<3>([&](auto LL) {
-                constexpr int l = LL();
-                const Real a = eb0 * Real(k.D[fb + n * (fd + l)]);
-                static_for<3>([&](auto KK) {
-                  constexpr int kk = KK();
-                  Kacc[kk] += double(a * W[l * 3 + kk]);
-                });
-              });
-            }
+            nf_e = lo;
           }
+          drow = k.dsh + size_t(b) * k.nsh;
+          fbase = 0;
+          row_open = true;
+        }
+        const int nch = Kokkos::min(int(TEAM), nf_e - fbase);
+        if (nch <= 0) {
+          row_open = false;
+          e += nseg;
+          continue;
+        }
+        if (nfill + nch > BUF)
+          break;
+        const int f = fbase + r;
+        bool on = false;
+        if (r < nch) {
+          const int *eq = k.kent + 3 * size_t(f0 + f);
+          const double bnd = bqp * k.kQ[eq[0]] * drow[eq[1]];
+          on = bnd >= k.cut && (k.cut_hi <= 0.0 || bnd < k.cut_hi);
+        }
+        const int nadd = compact_ef_chunk<TEAM>(team, r, nch, on, e, f, ce, cf, wcnt, nfill);
+        nfill += nadd;
+        fbase += TEAM;
+        if (fbase >= nf_e) {
+          row_open = false;
+          e += nseg;
+        }
+        if (nfill >= FLUSH_AT)
+          break;
+      }
+      if (nfill == 0)
+        break;
+      // Single flush callsite so NVCC inlines eval_prim_quartet with Kacc in registers!
+      team.team_barrier();
+      if (r == 0)
+        cslot[0] = 0;
+      int total_prims = 0;
+      Kokkos::parallel_scan(
+          Kokkos::TeamThreadRange(team, nfill),
+          [&](const int m, int &acc, const bool final) {
+            const int p = k.bent[3 * size_t(e0 + ce[m])];
+            const int q = k.kent[3 * size_t(f0 + cf[m])];
+            acc += (k.bpo[p + 1] - k.bpo[p]) * (k.kpo[q + 1] - k.kpo[q]);
+            if (final)
+              cslot[m + 1] = acc;
+          },
+          total_prims);
+      team.team_barrier();
+      if constexpr (F32) {
+        static_for<NACC>([&](auto C) { Kacc[C()] = Acc(0); });
+      }
+      const bool unit_prim = (total_prims == nfill);
+      for (int w = r; w < total_prims; w += nt) {
+        int lo = w, rem = 0;
+        if (!unit_prim) {
+          lo = 0;
+          int hi = nfill;
+          while (lo + 1 < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (cslot[mid] <= w)
+              lo = mid;
+            else
+              hi = mid;
+          }
+          rem = w - cslot[lo];
+        }
+        const int *ep = k.bent + 3 * size_t(e0 + ce[lo]);
+        const int *eq = k.kent + 3 * size_t(f0 + cf[lo]);
+        const int p = ep[0], q = eq[0];
+        const int npc = unit_prim ? 1 : (k.kpo[q + 1] - k.kpo[q]);
+        const int qa = unit_prim ? k.bpo[p] : (k.bpo[p] + rem / npc);
+        const int qc = unit_prim ? k.kpo[q] : (k.kpo[q] + rem % npc);
+        eval_prim_quartet(ep, eq, qa, qc, nfx, nfy, Kacc);
+      }
+      if constexpr (F32) {
+        static_for<NFX>([&](auto II) {
+          constexpr int i = II();
+          static_for<NFY>([&](auto KK) {
+            constexpr int kk = KK();
+            if (i < nfx && kk < nfy)
+              sm_red[r * CHUNK + i * nfy + kk] = Kacc[i * NFY + kk];
+          });
+        });
+        team.team_barrier();
+        for (int c = r; c < nfx * nfy; c += nt) {
+          double s = 0.0;
+          for (int m = 0; m < nt; ++m)
+            s += double(sm_red[m * CHUNK + c]);
+          Kblk[c] += s;
         }
       }
       team.team_barrier();
+      nfill = 0;
     }
-    // the team's sum, in a fixed order: NFX * NFY <= 9 <= CHUNK for LP + LQ <= 2,
-    // so static_for keeps Kacc 100% statically indexed (zero local-memory spills).
-    const int fx = k.first_bf[x], fy = k.first_bf[y], r = team.team_rank();
-    static_assert(NFX * NFY <= CHUNK, "EriKThreadKernel block must fit in one CHUNK");
-    static_for<NFX>([&](auto II) {
-      constexpr int i = II();
-      static_for<NFY>([&](auto KK) {
-        constexpr int kk = KK();
-        if (i < nfx && kk < nfy)
-          sm(r * CHUNK + i * nfy + kk) = Kacc[i * NFY + kk];
-      });
-    });
-    team.team_barrier();
-    for (int c = r; c < nfx * nfy; c += team.team_size()) {
-      double s = 0.0;
-      for (int m = 0; m < team.team_size(); ++m)
-        s += sm(m * CHUNK + c);
-      const int i = c / nfy, kk = c % nfy;
-      if (nseg > 1) {
+
+    const int fx = k.first_bf[x], fy = k.first_bf[y];
+    if constexpr (F32) {
+      for (int c = r; c < nfx * nfy; c += nt) {
+        const double s = Kblk[c];
+        if (s == 0.0)
+          continue;
+        const int i = c / nfy, kk = c % nfy;
         Kokkos::atomic_add(&k.K[(fx + i) + n * (fy + kk)], s);
-        if (x != y)
+        if (!same || x != y)
           Kokkos::atomic_add(&k.K[(fy + kk) + n * (fx + i)], s);
-      } else {
-        k.K[(fx + i) + n * (fy + kk)] += s;
-        if (x != y)
-          k.K[(fy + kk) + n * (fx + i)] += s;
+      }
+    } else {
+      static_for<NFX>([&](auto II) {
+        constexpr int i = II();
+        static_for<NFY>([&](auto KK) {
+          constexpr int kk = KK();
+          if (i < nfx && kk < nfy)
+            sm_red[r * CHUNK + i * nfy + kk] = Kacc[i * NFY + kk];
+        });
+      });
+      team.team_barrier();
+      for (int c = r; c < nfx * nfy; c += nt) {
+        double s = 0.0;
+        for (int m = 0; m < nt; ++m)
+          s += double(sm_red[m * CHUNK + c]);
+        if (s == 0.0)
+          continue;
+        const int i = c / nfy, kk = c % nfy;
+        Kokkos::atomic_add(&k.K[(fx + i) + n * (fy + kk)], s);
+        if (!same || x != y)
+          Kokkos::atomic_add(&k.K[(fy + kk) + n * (fx + i)], s);
       }
     }
     team.team_barrier();
   }
 };
 
-// A team per owner block (x, y), x >= y, x a shell of the bra class's pairs
-// and y of the ket class's: K_xy += sum over the pairs (x, b) and (y, d) of
-// the classes of (xb|yd) D_bd. The team takes the pairs of pairs one at a
-// time, all its threads on each: per bra primitive pair, with
-//   W_t(k, l) = sum_ket prims pref (-1)^|t| sum_tau R_(t+tau)(Q - P) E^yd_tau(k, l),
-//   A_t(i, l) = sum_j E^xb_t(i, j) D(b_j, d_l),
-//   K[i][k] += sum_t sum_l A_t(i, l) W_t(k, l),
-// R of a block of bra primitives' quartets made at once into team scratch,
-// those primitives' W and A there too (d's functions in tiles that fit),
-// and each thread owning fixed entries of the block (their sums split among
-// the team's other threads in fixed parts when the block is small), so that
-// every sum is in a fixed order.
-// Kets with Q_xb Q_yd max|D_bd| in [cut, cut_hi) (cut_hi 0: no top).
+// High-L classes (LP + LQ >= 5): a team per owner block (x, y).
+// Uses early block skip, hardware ballot screening, persistent survivor
+// buffering across rows, and batched parallel make_r across all TEAM threads
+// before contracting W and A in team scratch.
 template <int LP, int LQ, typename Real> struct EriKDevKernel {
   static constexpr bool F32 = std::is_same_v<Real, float>;
   static constexpr int PS = F32 ? 18 : 14;
   static constexpr int L = LP + LQ, NHB = nherm(LP), NHC = nherm(LQ), NHR = nherm(L);
   static constexpr int NFX = ncart(LP < 4 ? LP : 4), NFY = ncart(LQ < 4 ? LQ : 4);
-  // Team size and scratch budgets per backend: on MI250X (64 KB of LDS per
-  // CU) smaller budgets and two-wave teams keep more teams resident.
 #if defined(KOKKOS_ENABLE_HIP)
   static constexpr int TEAM = 128, RBASE = 1024, WMAX = 1024;
 #else
-  static constexpr int TEAM = device_build ? 64 : 1, RBASE = 3072, WMAX = 2560;
+  // On CUDA, slightly tighter FP64 scratch budgets raise SM occupancy from 2 -> 3 blocks/SM.
+  static constexpr int TEAM = device_build ? 64 : 1;
+  static constexpr int RBASE = F32 ? 3072 : 2048;
+  static constexpr int WMAX = F32 ? 2560 : 1280;
 #endif
-  // K entries a thread owns
+  static constexpr int BUF = 128, BTILE = 64, SMAX = 64;
   static constexpr int NOWN = (NFX * NFY + TEAM - 1) / TEAM;
-  // team scratch, in Reals: R of a block of primitive quartets (at most
-  // RMAX), then W and A (at most WMAX unless one primitive's W and A for
-  // one function needs more), each sized for the class
   static constexpr int RMAX = RBASE > NHR ? RBASE : NHR;
   EriKArgs k;
   int nseg{1};
   bool same{false};
 
   using Team = Kokkos::TeamPolicy<ExecSpace>::member_type;
-  // R's index of (t + tau) per (h, hc), in scratch while small
   static constexpr bool ITAB = NHB * NHC <= 2048;
   static constexpr int NIDX = ITAB ? NHB * NHC : 1;
-  // R's budget also leaves W, A and the rest within the device's scratch
+  static constexpr int EXTRA_BYTES = int((2 * BUF + BTILE + 2 * SMAX + 8) * sizeof(int)) + 192;
+
   KINT_FN static int rbud(const EriKArgs &a) {
-    const long need = long(NHR) * a.kmaxprim * (a.bmaxprim < 4 ? a.bmaxprim : 4);
-    const long fit = (long(a.smax) - 128 - long(NIDX) * long(sizeof(short))) / long(sizeof(Real)) -
-                     wbud(a) - TEAM;
+    const long batch_min = long(NHR) * 32L < RMAX ? long(NHR) * 32L : RMAX;
+    const long pair_need = long(NHR) * a.kmaxprim * (a.bmaxprim < 4 ? a.bmaxprim : 4);
+    const long need = pair_need > batch_min ? pair_need : batch_min;
+    const long fit =
+        (long(a.smax) - EXTRA_BYTES - long(NIDX) * long(sizeof(short))) / long(sizeof(Real)) -
+        wbud(a) - TEAM;
     const long top = fit < RMAX ? fit : RMAX;
     return int(need < NHR ? NHR : need > top ? (top > NHR ? top : NHR) : need);
   }
   KINT_FN static int wbud(const EriKArgs &a) {
-    const long need =
-        long(NHB) * (a.nfx_max + a.nfy_max) * a.nfd_max * (a.bmaxprim < 16 ? a.bmaxprim : 16);
-    // at least one primitive's W and A for one of d's functions
+    // Batch up to 4 bra-prim slices in Ws while keeping scratch small for high SM occupancy.
+    const long mult = a.bmaxprim > 4 ? (a.bmaxprim < 8 ? a.bmaxprim : 8) : 4;
+    const long need = long(NHB) * (a.nfx_max + a.nfy_max) * a.nfd_max * mult;
     const long least = long(NHB) * (a.nfx_max + a.nfy_max);
     return int(need > WMAX ? (least > WMAX ? least : WMAX) : need);
   }
   static size_t scratch_bytes(const EriKArgs &a) {
-    return size_t(rbud(a) + wbud(a) + TEAM) * sizeof(Real) + NIDX * sizeof(short) + 128;
+    return size_t(rbud(a) + wbud(a) + TEAM) * sizeof(Real) + NIDX * sizeof(short) + EXTRA_BYTES;
   }
 
   KINT_FN const Real *bp() const {
@@ -450,8 +621,13 @@ template <int LP, int LQ, typename Real> struct EriKDevKernel {
     else
       return k.ktab;
   }
+  KINT_FN Real dval(int row, int col) const {
+    if constexpr (F32)
+      return k.Df[row + size_t(k.nbf) * col];
+    else
+      return k.D[row + size_t(k.nbf) * col];
+  }
 
-  // pref R_t(Q - P) of bra primitive qa and ket primitive qc into R
   KINT_FN void make_r(int qa, int qc, Real *R) const {
     const Real *pa = bp() + PS * size_t(qa), *pc = kp() + PS * size_t(qc);
     const Real pe = pa[0], qe = pc[0];
@@ -479,14 +655,56 @@ template <int LP, int LQ, typename Real> struct EriKDevKernel {
     const int blk = team.league_rank() / nseg, seg = team.league_rank() % nseg;
     int ix, iy;
     decode_owner(k, same, blk, ix, iy);
-    const int x = k.bsh[ix], y = k.ksh[iy];
-    if (x < y)
+    const int e0 = k.boff[ix], ne_all = k.boff[ix + 1] - e0;
+    const int f0 = k.koff[iy], nf_all = k.koff[iy + 1] - f0;
+    if (ne_all == 0 || nf_all == 0)
       return;
+    const double bq0 = k.bQ[k.bent[3 * size_t(e0)]];
+    const double kq0 = k.kQ[k.kent[3 * size_t(f0)]];
+    if (k.cut > 0.0 && bq0 * kq0 * k.dsh_all < k.cut)
+      return;
+    int ne = ne_all, nf = nf_all;
+    if (k.cut > 0.0 && k.dsh_all > 0.0) {
+      const double bneed = k.cut / (kq0 * k.dsh_all);
+      if (k.bQ[k.bent[3 * size_t(e0 + ne_all - 1)]] < bneed) {
+        int lo = 0, hi = ne_all;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (k.bQ[k.bent[3 * size_t(e0 + m)]] >= bneed)
+            lo = m + 1;
+          else
+            hi = m;
+        }
+        ne = lo;
+      }
+      const double kneed = k.cut / (bq0 * k.dsh_all);
+      if (k.kQ[k.kent[3 * size_t(f0 + nf_all - 1)]] < kneed) {
+        int lo = 0, hi = nf_all;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (k.kQ[k.kent[3 * size_t(f0 + m)]] >= kneed)
+            lo = m + 1;
+          else
+            hi = m;
+        }
+        nf = lo;
+      }
+    }
+    if (ne == 0 || nf == 0)
+      return;
+
+    const int x = k.bsh[ix], y = k.ksh[iy];
     const int nt = team.team_size(), r = team.team_rank();
-    const int RBUD = rbud(k), WBUD = wbud(k);
+    const int RBUD = rbud(k), WBUD = wbud(k), rslots = RBUD / NHR;
     Real *Rs = static_cast<Real *>(team.team_scratch(0).get_shmem(sizeof(Real) * RBUD));
     Real *Ws = static_cast<Real *>(team.team_scratch(0).get_shmem(sizeof(Real) * WBUD));
     Real *Ps = static_cast<Real *>(team.team_scratch(0).get_shmem(sizeof(Real) * TEAM));
+    int *ce = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * BUF));
+    int *cf = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * BUF));
+    int *cslot = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * (BTILE + 3)));
+    int *s_mb = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * SMAX));
+    int *s_a = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * SMAX));
+    int *wcnt = static_cast<int *>(team.team_scratch(0).get_shmem(sizeof(int) * 2));
     short *Is = static_cast<short *>(team.team_scratch(0).get_shmem(sizeof(short) * NIDX));
     if constexpr (ITAB) {
       for (int w = r; w < NHB * NHC; w += nt) {
@@ -497,80 +715,96 @@ template <int LP, int LQ, typename Real> struct EriKDevKernel {
       team.team_barrier();
     }
     const int nfx = nbf_shell(k.lsh[x], k.pure), nfy = nbf_shell(k.lsh[y], k.pure);
-    const int e0 = k.boff[ix], ne = k.boff[ix + 1] - e0;
-    const int f0 = k.koff[iy], nf = k.koff[iy + 1] - f0;
-    const double kq0 = nf > 0 ? k.kQ[k.kent[3 * size_t(f0)]] : 0.0;
+    // Every pair in this owner block has identical nfb and nfd (owner shells x, y are fixed).
+    const int nfb_blk = nbf_shell(k.lsh[k.bent[3 * size_t(e0) + 1]], k.pure);
+    const int nfd_blk = nbf_shell(k.lsh[k.kent[3 * size_t(f0) + 1]], k.pure);
+    const int lt_blk = Kokkos::max(1, Kokkos::min(nfd_blk, WBUD / (NHB * (nfx + nfy))));
+    const int per_a_blk = NHB * (nfx + nfy) * lt_blk;
+    const int max_qa_blk = Kokkos::max(1, WBUD / per_a_blk);
+    const int nik = nfx * nfy, np = nik < nt ? nt / nik : 1;
     const size_t n = size_t(k.nbf);
     double Kacc[NOWN] = {};
-    for (int e = seg; e < ne; e += nseg) {
-      const int *ep = k.bent + 3 * size_t(e0 + e);
-      const int p = ep[0], b = ep[1];
-      const double bqp = k.bQ[p];
-      if (bqp * kq0 * k.dsh_all < k.cut)
-        break;
-      const double dmb = k.dsh_max[b];
-      if (bqp * kq0 * dmb < k.cut)
-        continue;
-      const bool xfirst = ep[2];
-      const int nfb = nbf_shell(k.lsh[b], k.pure), fb = k.first_bf[b];
-      const int sx = xfirst ? nfb : 1, sbs = xfirst ? 1 : nfx;
-      const int pa0 = k.bpo[p], npa = k.bpo[p + 1] - pa0;
-      for (int f = 0; f < nf; ++f) {
-        const int *eq = k.kent + 3 * size_t(f0 + f);
-        const int q = eq[0], d = eq[1];
-        const double kqq = k.kQ[q];
-        if (bqp * kqq * dmb < k.cut)
-          break;
-        const double bnd = bqp * kqq * k.dsh[size_t(b) * k.nsh + d];
-        if (bnd < k.cut || (k.cut_hi > 0.0 && bnd >= k.cut_hi))
-          continue;
-        const bool yfirst = eq[2];
-        const int nfd = nbf_shell(k.lsh[d], k.pure), fd = k.first_bf[d];
-        const int sy = yfirst ? nfd : 1, sds = yfirst ? 1 : nfy;
-        const int pc0 = k.kpo[q], npc = k.kpo[q + 1] - pc0;
-        // d's functions per tile of W and A, and the Reals of one bra
-        // primitive's W and A in a tile
-        const int lt = Kokkos::max(1, Kokkos::min(nfd, WBUD / (NHB * (nfx + nfy))));
-        const int per = NHB * (nfx + nfy) * lt;
-        // R blocks: all ket primitives of QA bra primitives (their W and A
-        // made together), or (when one bra primitive's do not fit) CC ket
-        // primitives of one
-        const bool full = npc * NHR <= RBUD;
-        const int QA =
-            full ? Kokkos::max(1, Kokkos::min(npa, Kokkos::min(RBUD / (npc * NHR), WBUD / per)))
-                 : 1;
-        const int CC = full ? npc : RBUD / NHR;
-        for (int a0 = 0; a0 < npa; a0 += QA) {
-          const int nqa = Kokkos::min(QA, npa - a0);
-          if (full) {
-            for (int w = r; w < nqa * npc; w += nt)
-              make_r(pa0 + a0 + w / npc, pc0 + w % npc, Rs + size_t(w) * NHR);
-          }
-          for (int l0 = 0; l0 < nfd; l0 += lt) {
-            const int nl = Kokkos::min(lt, nfd - l0);
-            const int nw = NHB * nfy * nl, na = NHB * nfx * nl, nwa = nw + na;
-            for (int c0 = 0; c0 < npc; c0 += CC) {
-              const int c1 = Kokkos::min(npc, c0 + CC);
-              if (!full) {
-                if (c0 > 0)
-                  team.team_barrier();
-                for (int w = r; w < c1 - c0; w += nt)
-                  make_r(pa0 + a0, pc0 + c0 + w, Rs + size_t(w) * NHR);
+
+    auto flush = [&](int nfill) {
+      int m0 = 0;
+      while (m0 < nfill) {
+        const int p0 = k.bent[3 * size_t(e0 + ce[m0])];
+        const int q0 = k.kent[3 * size_t(f0 + cf[m0])];
+        const int npa0 = k.bpo[p0 + 1] - k.bpo[p0];
+        const int np0 = npa0 * (k.kpo[q0 + 1] - k.kpo[q0]);
+        if (np0 <= rslots && npa0 <= SMAX) {
+          if (r == 0) {
+            int tot = 0, mb = 0, nsl = 0;
+            cslot[0] = 0;
+            while (mb < BTILE && m0 + mb < nfill) {
+              const int pi = k.bent[3 * size_t(e0 + ce[m0 + mb])];
+              const int qi = k.kent[3 * size_t(f0 + cf[m0 + mb])];
+              const int npa = k.bpo[pi + 1] - k.bpo[pi];
+              const int npi = npa * (k.kpo[qi + 1] - k.kpo[qi]);
+              if (tot + npi > rslots || nsl + npa > SMAX)
+                break;
+              for (int a = 0; a < npa; ++a) {
+                s_mb[nsl] = mb;
+                s_a[nsl] = a;
+                ++nsl;
               }
-              team.team_barrier();
-              // per bra primitive ja of the block, at Ws + ja nwa: W entries
-              // (h, kk, l), then (on the first ket block) A's (h, i, l)
-              const int span = c0 == 0 ? nwa : nw;
-              for (int w = r; w < nqa * span; w += nt) {
-                const int ja = w / span, m = w % span;
+              tot += npi;
+              cslot[mb + 1] = tot;
+              ++mb;
+            }
+            cslot[BTILE + 1] = mb;
+            cslot[BTILE + 2] = nsl;
+          }
+          team.team_barrier();
+          const int nbatch = cslot[BTILE + 1], nsl = cslot[BTILE + 2], total_prims = cslot[nbatch];
+          if (total_prims == nbatch) {
+            for (int w = r; w < nbatch; w += nt) {
+              const int pi = k.bent[3 * size_t(e0 + ce[m0 + w])];
+              const int qi = k.kent[3 * size_t(f0 + cf[m0 + w])];
+              make_r(k.bpo[pi], k.kpo[qi], Rs + size_t(w) * NHR);
+            }
+          } else {
+            for (int w = r; w < total_prims; w += nt) {
+              int lo = 0, hi = nbatch;
+              while (lo + 1 < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (cslot[mid] <= w)
+                  lo = mid;
+                else
+                  hi = mid;
+              }
+              const int pi = k.bent[3 * size_t(e0 + ce[m0 + lo])];
+              const int qi = k.kent[3 * size_t(f0 + cf[m0 + lo])];
+              const int npc = k.kpo[qi + 1] - k.kpo[qi];
+              const int rem = w - cslot[lo];
+              make_r(k.bpo[pi] + rem / npc, k.kpo[qi] + rem % npc, Rs + size_t(w) * NHR);
+            }
+          }
+          team.team_barrier();
+          // Batched W/A contraction across up to max_qa_blk bra-prim slices simultaneously!
+          for (int s0 = 0; s0 < nsl; s0 += max_qa_blk) {
+            const int nqa = Kokkos::min(max_qa_blk, nsl - s0);
+            for (int l0 = 0; l0 < nfd_blk; l0 += lt_blk) {
+              const int nl = Kokkos::min(lt_blk, nfd_blk - l0);
+              const int nw = NHB * nfy * nl, na = NHB * nfx * nl, nwa = nw + na;
+              for (int w = r; w < nqa * nwa; w += nt) {
+                const int ja = w / nwa, m = w % nwa;
+                const int sl = s0 + ja;
+                const int mb = s_mb[sl], a_idx = s_a[sl];
+                const int *ep = k.bent + 3 * size_t(e0 + ce[m0 + mb]);
+                const int *eq = k.kent + 3 * size_t(f0 + cf[m0 + mb]);
+                const int p = ep[0], b = ep[1], q = eq[0], d = eq[1];
+                const bool xfirst = ep[2], yfirst = eq[2];
                 Real *out = Ws + size_t(ja) * nwa;
                 if (m < nw) {
+                  const int pc0 = k.kpo[q], npc = k.kpo[q + 1] - pc0;
+                  const int sy = yfirst ? nfd_blk : 1, sds = yfirst ? 1 : nfy;
                   const int h = m / (nfy * nl), kk = (m / nl) % nfy, l = l0 + m % nl;
                   const int tv = k.tuv[h], t = tv & 63, u = (tv >> 6) & 63, v = tv >> 12;
+                  const int rbase = cslot[mb] + a_idx * npc;
                   Real sum = Real(0);
-                  for (int c = c0; c < c1; ++c) {
-                    const int slot = full ? ja * npc + c : c - c0;
-                    const Real *Rc = Rs + size_t(slot) * NHR;
+                  for (int c = 0; c < npc; ++c) {
+                    const Real *Rc = Rs + size_t(rbase + c) * NHR;
                     const Real *Ec =
                         ktb() + size_t(pc0 + c) * k.tsk + size_t(kk * sy + l * sds) * NHC;
                     if constexpr (ITAB) {
@@ -586,82 +820,223 @@ template <int LP, int LQ, typename Real> struct EriKDevKernel {
                     } else {
                       for (int hc = 0; hc < NHC; ++hc) {
                         const int wv = k.tuv[hc];
-                        sum +=
-                            Rc[hermite_index(t + (wv & 63), u + ((wv >> 6) & 63), v + (wv >> 12))] *
-                            Ec[hc];
+                        sum += Rc[hermite_index(t + (wv & 63), u + ((wv >> 6) & 63),
+                                                v + (wv >> 12))] *
+                               Ec[hc];
                       }
                     }
                   }
                   if ((t + u + v) & 1)
                     sum = -sum;
-                  out[m] = c0 == 0 ? sum : out[m] + sum;
+                  out[m] = sum;
                 } else {
+                  const int fb = k.first_bf[b], fd = k.first_bf[d];
+                  const int sx = xfirst ? nfb_blk : 1, sbs = xfirst ? 1 : nfx;
                   const int mm = m - nw;
                   const int h = mm / (nfx * nl), i = (mm / nl) % nfx, l = l0 + mm % nl;
-                  const Real *Eb = bt() + size_t(pa0 + a0 + ja) * k.tsb;
+                  const Real *Eb = bt() + size_t(k.bpo[p] + a_idx) * k.tsb;
                   Real a = Real(0);
-                  for (int j = 0; j < nfb; ++j)
-                    a += Eb[(i * sx + j * sbs) * NHB + h] * Real(k.D[(fb + j) + n * (fd + l)]);
+                  for (int j = 0; j < nfb_blk; ++j)
+                    a += Eb[(i * sx + j * sbs) * NHB + h] * dval(fb + j, fd + l);
                   out[m] = a;
                 }
               }
-            }
-            team.team_barrier();
-            // K[i][kk] += sum_ja sum_h sum_l A[ja][h][i][l] W[ja][h][kk][l]:
-            // when the block has fewer entries than the team, its threads
-            // split each entry's sum over (ja, h) into np parts, summed in
-            // order by the entry's owner
-            const int nik = nfx * nfy, np = nik < nt ? nt / nik : 1;
-            const int nh = nqa * NHB;
-            auto part = [&](int i, int kk, int g) {
-              Real sum = Real(0);
-              for (int jh = g; jh < nh; jh += np) {
-                const int ja = jh / NHB, h = jh % NHB;
-                const Real *wj = Ws + size_t(ja) * nwa;
-                const Real *ah = wj + nw + (h * nfx + i) * nl, *wh = wj + (h * nfy + kk) * nl;
-                for (int l = 0; l < nl; ++l)
-                  sum += ah[l] * wh[l];
-              }
-              return sum;
-            };
-            if (np > 1) {
-              if (r < np * nik)
-                Ps[r] = part((r % nik) / nfy, r % nfy, r / nik);
               team.team_barrier();
-              if (r < nik) {
+              const int nh = nqa * NHB;
+              auto part = [&](int i, int kk, int g) {
                 Real sum = Real(0);
-                for (int g = 0; g < np; ++g)
-                  sum += Ps[g * nik + r];
-                Kacc[0] += double(sum);
+                for (int jh = g; jh < nh; jh += np) {
+                  const int ja = jh / NHB, h = jh % NHB;
+                  const Real *wj = Ws + size_t(ja) * nwa;
+                  const Real *ah = wj + nw + (h * nfx + i) * nl, *wh = wj + (h * nfy + kk) * nl;
+                  for (int l = 0; l < nl; ++l)
+                    sum += ah[l] * wh[l];
+                }
+                return sum;
+              };
+              if (np > 1) {
+                if (r < np * nik)
+                  Ps[r] = part((r % nik) / nfy, r % nfy, r / nik);
+                team.team_barrier();
+                if (r < nik) {
+                  Real sum = Real(0);
+                  for (int g = 0; g < np; ++g)
+                    sum += Ps[g * nik + r];
+                  Kacc[0] += double(sum);
+                }
+              } else {
+                for (int o = 0; o < NOWN; ++o) {
+                  const int c = r + o * nt;
+                  if (c >= nik)
+                    break;
+                  Kacc[o] += double(part(c / nfy, c % nfy, 0));
+                }
               }
-            } else {
-              for (int o = 0; o < NOWN; ++o) {
-                const int c = r + o * nt;
-                if (c >= nik)
-                  break;
-                Kacc[o] += double(part(c / nfy, c % nfy, 0));
-              }
+              team.team_barrier();
             }
-            team.team_barrier();
           }
+          m0 += nbatch;
+        } else {
+          const int *ep = k.bent + 3 * size_t(e0 + ce[m0]);
+          const int *eq = k.kent + 3 * size_t(f0 + cf[m0]);
+          const int p = ep[0], b = ep[1], q = eq[0], d = eq[1];
+          const bool xfirst = ep[2], yfirst = eq[2];
+          const int nfb = nbf_shell(k.lsh[b], k.pure), fb = k.first_bf[b];
+          const int nfd = nbf_shell(k.lsh[d], k.pure), fd = k.first_bf[d];
+          const int sx = xfirst ? nfb : 1, sbs = xfirst ? 1 : nfx;
+          const int sy = yfirst ? nfd : 1, sds = yfirst ? 1 : nfy;
+          const int pa0 = k.bpo[p], npa = k.bpo[p + 1] - pa0;
+          const int pc0 = k.kpo[q], npc = k.kpo[q + 1] - pc0;
+          const int lt = Kokkos::max(1, Kokkos::min(nfd, WBUD / (NHB * (nfx + nfy))));
+          const int CC = rslots;
+          const int nik = nfx * nfy, np = nik < nt ? nt / nik : 1;
+          for (int a0 = 0; a0 < npa; ++a0) {
+            for (int l0 = 0; l0 < nfd; l0 += lt) {
+              const int nl = Kokkos::min(lt, nfd - l0);
+              const int nw = NHB * nfy * nl, na = NHB * nfx * nl, nwa = nw + na;
+              for (int c0 = 0; c0 < npc; c0 += CC) {
+                const int c1 = Kokkos::min(npc, c0 + CC);
+                if (c0 > 0)
+                  team.team_barrier();
+                for (int w = r; w < c1 - c0; w += nt)
+                  make_r(pa0 + a0, pc0 + c0 + w, Rs + size_t(w) * NHR);
+                team.team_barrier();
+                const int span = c0 == 0 ? nwa : nw;
+                for (int m = r; m < span; m += nt) {
+                  if (m < nw) {
+                    const int h = m / (nfy * nl), kk = (m / nl) % nfy, l = l0 + m % nl;
+                    const int tv = k.tuv[h], t = tv & 63, u = (tv >> 6) & 63, v = tv >> 12;
+                    Real sum = Real(0);
+                    for (int c = c0; c < c1; ++c) {
+                      const Real *Rc = Rs + size_t(c - c0) * NHR;
+                      const Real *Ec =
+                          ktb() + size_t(pc0 + c) * k.tsk + size_t(kk * sy + l * sds) * NHC;
+                      if constexpr (ITAB) {
+                        const short *ih = Is + h * NHC;
+                        for (int hc = 0; hc < NHC; ++hc)
+                          sum += Rc[ih[hc]] * Ec[hc];
+                      } else {
+                        for (int hc = 0; hc < NHC; ++hc) {
+                          const int wv = k.tuv[hc];
+                          sum += Rc[hermite_index(t + (wv & 63), u + ((wv >> 6) & 63),
+                                                  v + (wv >> 12))] *
+                                 Ec[hc];
+                        }
+                      }
+                    }
+                    if ((t + u + v) & 1)
+                      sum = -sum;
+                    Ws[m] = c0 == 0 ? sum : Ws[m] + sum;
+                  } else {
+                    const int mm = m - nw;
+                    const int h = mm / (nfx * nl), i = (mm / nl) % nfx, l = l0 + mm % nl;
+                    const Real *Eb = bt() + size_t(pa0 + a0) * k.tsb;
+                    Real a = Real(0);
+                    for (int j = 0; j < nfb; ++j)
+                      a += Eb[(i * sx + j * sbs) * NHB + h] * dval(fb + j, fd + l);
+                    Ws[m] = a;
+                  }
+                }
+              }
+              team.team_barrier();
+              auto part = [&](int i, int kk, int g) {
+                Real sum = Real(0);
+                for (int h = g; h < NHB; h += np) {
+                  const Real *ah = Ws + nw + (h * nfx + i) * nl, *wh = Ws + (h * nfy + kk) * nl;
+                  for (int l = 0; l < nl; ++l)
+                    sum += ah[l] * wh[l];
+                }
+                return sum;
+              };
+              if (np > 1) {
+                if (r < np * nik)
+                  Ps[r] = part((r % nik) / nfy, r % nfy, r / nik);
+                team.team_barrier();
+                if (r < nik) {
+                  Real sum = Real(0);
+                  for (int g = 0; g < np; ++g)
+                    sum += Ps[g * nik + r];
+                  Kacc[0] += double(sum);
+                }
+              } else {
+                for (int o = 0; o < NOWN; ++o) {
+                  const int c = r + o * nt;
+                  if (c >= nik)
+                    break;
+                  Kacc[o] += double(part(c / nfy, c % nfy, 0));
+                }
+              }
+              team.team_barrier();
+            }
+          }
+          ++m0;
+        }
+      }
+      team.team_barrier();
+    };
+
+    const double kq_last = k.kQ[k.kent[3 * size_t(f0 + nf - 1)]];
+    int nfill = 0;
+    for (int e = seg; e < ne; e += nseg) {
+      const int *ep = k.bent + 3 * size_t(e0 + e);
+      const int p = ep[0], b = ep[1];
+      const double bqp = k.bQ[p], dmb = k.dsh_max[b];
+      if (bqp * kq0 * dmb < k.cut)
+        continue;
+      int nf_e = nf;
+      if (nf > TEAM && k.cut > 0.0 && bqp * kq_last * dmb < k.cut) {
+        const double need = k.cut / (bqp * dmb);
+        int lo = 0, hi = nf;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (k.kQ[k.kent[3 * size_t(f0 + m)]] >= need)
+            lo = m + 1;
+          else
+            hi = m;
+        }
+        nf_e = lo;
+      }
+      const double *drow = k.dsh + size_t(b) * k.nsh;
+      for (int fbase = 0; fbase < nf_e; fbase += TEAM) {
+        const int nch = Kokkos::min(int(TEAM), nf_e - fbase);
+        if (nfill + nch > BUF) {
+          team.team_barrier();
+          flush(nfill);
+          nfill = 0;
+        }
+        const int f = fbase + r;
+        bool on = false;
+        if (r < nch) {
+          const int *eq = k.kent + 3 * size_t(f0 + f);
+          const double bnd = bqp * k.kQ[eq[0]] * drow[eq[1]];
+          on = bnd >= k.cut && (k.cut_hi <= 0.0 || bnd < k.cut_hi);
+        }
+        const int nadd = compact_ef_chunk<TEAM>(team, r, nch, on, e, f, ce, cf, wcnt, nfill);
+        nfill += nadd;
+        if (nfill >= BTILE) {
+          team.team_barrier();
+          flush(nfill);
+          nfill = 0;
         }
       }
     }
+    if (nfill > 0) {
+      team.team_barrier();
+      flush(nfill);
+    }
+
     const int fx = k.first_bf[x], fy = k.first_bf[y];
     for (int o = 0; o < NOWN; ++o) {
       const int c = r + o * nt;
       if (c >= nfx * nfy)
         break;
+      const double v = Kacc[o];
+      if (v == 0.0)
+        continue;
       const int i = c / nfy, kk = c % nfy;
-      if (nseg > 1) {
-        Kokkos::atomic_add(&k.K[(fx + i) + n * (fy + kk)], Kacc[o]);
-        if (x != y)
-          Kokkos::atomic_add(&k.K[(fy + kk) + n * (fx + i)], Kacc[o]);
-      } else {
-        k.K[(fx + i) + n * (fy + kk)] += Kacc[o];
-        if (x != y)
-          k.K[(fy + kk) + n * (fx + i)] += Kacc[o];
-      }
+      Kokkos::atomic_add(&k.K[(fx + i) + n * (fy + kk)], v);
+      if (!same || x != y)
+        Kokkos::atomic_add(&k.K[(fy + kk) + n * (fx + i)], v);
     }
   }
 };
