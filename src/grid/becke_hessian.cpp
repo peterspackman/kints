@@ -50,7 +50,8 @@ void add_becke_weight_hessian(const MolecularGrid &grid, const double *e, const 
   DV Ht("kint::becke_hess_H", size_t(target) * n3 * n3),
       GL("kint::becke_hess_work", size_t(target) * BeckeHessKernel::work(natom)),
       rc("kint::becke_hess_rc", size_t(target) * 6 * n3), ss("kint::becke_hess_s", size_t(target) * 9);
-  const int team = std::clamp((natom * (natom - 1) / 2 + 31) / 32 * 32, 32, 256);
+  const int team =
+      device_build ? std::clamp((natom * (natom - 1) / 2 + 31) / 32 * 32, 32, 256) : 1;
   const bool prof = profiling();
   Kokkos::Timer timer;
   double tk = 0, tr = 0;
