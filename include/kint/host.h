@@ -334,6 +334,11 @@ public:
   // energy_density npoints, points in the constructor's order.
   double gradient(const std::vector<const double *> &D, double *function_terms, double *point_terms,
                   double *energy_density) const;
+  // Nuclear gradient of the Becke partition weights on the plan's grid:
+  //   grad[A + natom * d] = sum_g energy_density[g] dw_g / dR_{A, d}
+  // (natom x 3 column-major host array; energy_density in constructor's point
+  // order, e.g. from gradient()). Runs on the active backend (GPU/CPU).
+  void becke_weight_gradient(const double *energy_density, double *grad) const;
   // E_xc of the same densities as vxc with its products in fp64 (no
   // potential).
   double energy_fp64(const std::vector<const double *> &D) const;

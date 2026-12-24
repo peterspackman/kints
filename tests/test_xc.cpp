@@ -916,3 +916,104 @@ TEST_CASE("VV10 energy against a host double sum and its potential by finite dif
     }
   }
 }
+
+TEST_CASE("Becke weight gradient", "[xc][grid]") {
+  const std::vector<Atom> atoms = {
+      {8, {0.0, 0.0, 0.2}},
+      {1, {0.0, 1.43, -0.9}},
+      {6, {1.8, -0.7, 0.3}},
+      {1, {-1.2, -0.9, -0.4}},
+  };
+  const int natom = int(atoms.size());
+  GridOptions gopt;
+  gopt.partition_cutoff = 0.0;
+  const MolecularGrid grid = MolecularGrid::cosx(atoms, 1, gopt);
+  const int npts = grid.npoints();
+  auto pts_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, grid.device().points);
+  auto ba_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, grid.device().batch_atom);
+  auto bo_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, grid.device().batch_offset);
+  std::vector<int> patom(npts);
+  for (int b = 0; b < grid.nbatches(); ++b)
+    for (int g = bo_h(b); g < bo_h(b + 1); ++g)
+      patom[g] = ba_h(b);
+
+  // Smooth test integrand e(r - r_A) held fixed in the parent atom's frame
+  std::vector<double> e_host(npts);
+  for (int g = 0; g < npts; ++g) {
+    const int A = patom[g];
+    const double dx = pts_h(g, 0) - atoms[A].r[0];
+    const double dy = pts_h(g, 1) - atoms[A].r[1];
+    const double dz = pts_h(g, 2) - atoms[A].r[2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    e_host[g] = std::exp(-0.5 * r2) * (1.0 + 0.3 * dx - 0.2 * dy + 0.1 * dz);
+  }
+  Kokkos::View<double *, MemSpace> e_dev("test_becke_e", npts);
+  Kokkos::deep_copy(e_dev, Kokkos::View<const double *, Kokkos::HostSpace>(e_host.data(), npts));
+
+  const auto G_mat = grid.becke_weight_gradient(e_dev, false);
+  auto G = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, G_mat);
+
+  // Translational invariance: sum_A G(A, d) = 0
+  for (int d = 0; d < 3; ++d) {
+    double s = 0.0;
+    for (int a = 0; a < natom; ++a)
+      s += G(a, d);
+    CHECK(std::abs(s) < 1e-13);
+  }
+
+  // Central finite differences against MolecularGrid::cosx at displaced geometries
+  const double h = 1e-5;
+  auto eval_E = [&](const std::vector<Atom> &at) {
+    const MolecularGrid gd = MolecularGrid::cosx(at, 1, gopt);
+    auto ph = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gd.device().points);
+    auto bah = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gd.device().batch_atom);
+    auto boh = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gd.device().batch_offset);
+    double sum = 0.0;
+    for (int b = 0; b < gd.nbatches(); ++b) {
+      const int A = bah(b);
+      for (int g = boh(b); g < boh(b + 1); ++g) {
+        const double dx = ph(g, 0) - at[A].r[0];
+        const double dy = ph(g, 1) - at[A].r[1];
+        const double dz = ph(g, 2) - at[A].r[2];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        const double ev = std::exp(-0.5 * r2) * (1.0 + 0.3 * dx - 0.2 * dy + 0.1 * dz);
+        sum += ph(g, 3) * ev;
+      }
+    }
+    return sum;
+  };
+  double max_err = 0.0;
+  for (int a = 0; a < natom; ++a) {
+    for (int d = 0; d < 3; ++d) {
+      auto ap = atoms, am = atoms;
+      ap[a].r[d] += h;
+      am[a].r[d] -= h;
+      const double fd = (eval_E(ap) - eval_E(am)) / (2.0 * h);
+      max_err = std::max(max_err, std::abs(G(a, d) - fd));
+    }
+  }
+  std::printf("becke_weight_gradient: max |analytic - fd| %.2e\n", max_err);
+  CHECK(max_err < 1e-8);
+
+  // Also test from_points + source_order = true with permuted input order
+  std::vector<std::array<double, 4>> pts_in(npts);
+  std::vector<int> atom_in(npts);
+  std::vector<double> e_in(npts);
+  for (int g = 0; g < npts; ++g) {
+    const int dst = npts - 1 - g;
+    for (int k = 0; k < 4; ++k)
+      pts_in[dst][k] = pts_h(g, k);
+    atom_in[dst] = patom[g];
+    e_in[dst] = e_host[g];
+  }
+  const MolecularGrid grid2 = MolecularGrid::from_points(atoms, pts_in, atom_in);
+  Kokkos::View<double *, MemSpace> e2_dev("test_becke_e2", npts);
+  Kokkos::deep_copy(e2_dev, Kokkos::View<const double *, Kokkos::HostSpace>(e_in.data(), npts));
+  auto G2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},
+                                                grid2.becke_weight_gradient(e2_dev, true));
+  double perm_err = 0.0;
+  for (int a = 0; a < natom; ++a)
+    for (int d = 0; d < 3; ++d)
+      perm_err = std::max(perm_err, std::abs(G2(a, d) - G(a, d)));
+  CHECK(perm_err < 1e-13);
+}

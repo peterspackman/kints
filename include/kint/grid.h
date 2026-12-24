@@ -45,6 +45,14 @@ public:
   int nbatches() const { return m_nbatches; }
   int max_batch_size() const { return m_max_batch; }
 
+  // Nuclear gradient of the Becke partition weights,
+  //   G(A, d) = sum_g e_g dw_g / dR_{A, d}   (natom x 3, points moving with
+  //   their parent atoms, e_g unweighted energy density at each point).
+  // e: npoints values on MemSpace in grid order, or in the caller's
+  // from_points order when source_order is true.
+  Matrix becke_weight_gradient(const Kokkos::View<const double *, MemSpace> &e,
+                               bool source_order = false) const;
+
   struct Device {
     Kokkos::View<double *[4], Kokkos::LayoutRight, MemSpace> points;       // x, y, z, weight
     Kokkos::View<int *, MemSpace> batch_offset;                            // nbatches + 1

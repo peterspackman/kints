@@ -135,6 +135,22 @@ double XC::gradient(const std::vector<const double *> &D, double *function_terms
   return g.energy;
 }
 
+void XC::becke_weight_gradient(const double *energy_density, double *grad) const {
+  auto &im = *m_impl;
+  const int np = im.grid.npoints();
+  const int natom = int(im.grid.device().atoms.extent(0));
+  Kokkos::View<double *, kint::MemSpace> e_dev(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::becke_e"),
+      std::max(np, 1));
+  if (np > 0)
+    Kokkos::deep_copy(Kokkos::subview(e_dev, std::make_pair(0, np)),
+                      Kokkos::View<const double *, Kokkos::HostSpace,
+                                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>(energy_density, np));
+  const kint::Matrix g = im.grid.becke_weight_gradient(e_dev, true);
+  if (natom > 0)
+    Kokkos::deep_copy(HostMatrix(grad, natom, 3), g);
+}
+
 double XC::electrons() const { return m_impl->plan->last_electrons(); }
 
 void XC::set_response_orbitals(const double *Co, int nocc, bool fp32, int n_alpha) {

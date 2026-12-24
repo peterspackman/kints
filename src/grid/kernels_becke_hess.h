@@ -85,6 +85,14 @@ struct BeckeHessKernel {
     const double dnu = 1.0 - 2.0 * a * mu;
     double s, s1, s2;
     cell2(mu, a, s, s1, s2);
+    if (s <= 0.0) {
+      for (int k = 0; k < 3; ++k)
+        vC[k] = vD[k] = 0.0;
+      if (second)
+        for (int k = 0; k < 9; ++k)
+          hCC[k] = hDD[k] = hCD[k] = 0.0;
+      return;
+    }
     const double f1 = s1 * dnu / s;
     for (int k = 0; k < 3; ++k) {
       vC[k] = f1 * mC[k];
@@ -166,14 +174,14 @@ struct BeckeHessKernel {
         const double PA = P[A];
         if (PA <= 0.0 || Z <= 0.0)
           continue;
-        const double w0 = w * Z / PA, Z2 = Z * Z;
+        const double invZ = 1.0 / Z, ew = ev * w;
         if (tid == 0) {
           int nl = 0;
           for (int C = 0; C < natom; ++C) {
             const bool live = P[C] > 0.0 && (C == A || P[C] >= 1e-18 * Z);
             kap[C] = !live ? 0.0
-                     : C == A ? ev * w0 * PA * Zo / Z2
-                              : -ev * w0 * P[C] * PA / Z2;
+                     : C == A ? ew * (Zo * invZ)
+                              : -ew * (P[C] * invZ);
             if (live)
               L[nl++] = C;
           }
@@ -204,12 +212,12 @@ struct BeckeHessKernel {
         for (int i = tid; i < n3; i += nt) {
           double z = 0.0;
           for (int k = 0; k < nl; ++k)
-            z += P[L[k]] * G[size_t(L[k]) * n3 + i];
+            z += (P[L[k]] * invZ) * G[size_t(L[k]) * n3 + i];
           gZ[i] = z;
-          gPA[i] = PA * G[size_t(A) * n3 + i];
+          gPA[i] = G[size_t(A) * n3 + i];
         }
         team.team_barrier();
-        const double c1 = -ev * w0 / Z2, c2 = 2.0 * ev * w0 * PA / (Z2 * Z);
+        const double c1 = -ew, c2 = 2.0 * ew;
         auto rank1 = [&](int i, int j) {
           double v = c1 * (gPA[i] * gZ[j] + gZ[i] * gPA[j]) + c2 * gZ[i] * gZ[j];
           for (int l = 0; l < nl; ++l) {

@@ -2,8 +2,13 @@
 #include "grid/kernels_becke_hess.h"
 #include "core/env.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <stdexcept>
 #include <vector>
+#if !KINT_DEVICE && defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace kint::detail {
 
@@ -133,3 +138,185 @@ void add_becke_weight_hessian(const MolecularGrid &grid, const double *e, const 
 }
 
 } // namespace kint::detail
+
+namespace kint {
+
+Matrix MolecularGrid::becke_weight_gradient(const Kokkos::View<const double *, MemSpace> &e,
+                                            bool source_order) const {
+  const auto &gd = m_dev;
+  const int natom = int(gd.atoms.extent(0));
+  const int nbatch = m_nbatches, npts = m_npoints;
+  Matrix out("kint::grid::becke_weight_gradient", natom, 3);
+  if (natom < 2 || npts == 0 || nbatch == 0)
+    return out;
+  if (int(e.extent(0)) < npts)
+    throw std::invalid_argument(
+        "kint::MolecularGrid::becke_weight_gradient: e shorter than npoints");
+
+  using DV = Kokkos::View<double *, MemSpace>;
+  using IV = Kokkos::View<int *, MemSpace>;
+  DV ew(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::grid::becke_ew"), npts);
+  const auto pts = gd.points;
+  if (source_order && !m_source.empty()) {
+    IV src(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::grid::becke_src"), npts);
+    Kokkos::deep_copy(src, Kokkos::View<const int *, Kokkos::HostSpace>(m_source.data(), npts));
+    Kokkos::parallel_for(
+        "kint::grid::becke_ew_src", Range<>(0, npts),
+        KOKKOS_LAMBDA(const int g) { ew(g) = pts(g, 3) * e(src(g)); });
+  } else {
+    Kokkos::parallel_for(
+        "kint::grid::becke_ew", Range<>(0, npts),
+        KOKKOS_LAMBDA(const int g) { ew(g) = pts(g, 3) * e(g); });
+  }
+
+  DV tab("kint::grid::becke_pairs", 5 * size_t(natom) * natom);
+  Kokkos::parallel_for("kint::grid::becke_pairs", Range<>(0, natom * natom),
+                       detail::BeckePairTable<double>{gd.atoms, tab.data(), natom});
+
+#if KINT_DEVICE
+  using Rows = Kokkos::View<double ***, Kokkos::LayoutRight, MemSpace>;
+  using Team = Kokkos::TeamPolicy<ExecSpace>;
+  using BK = detail::BeckeGradKernel<double>;
+  const int nbl = std::min(nbatch, 4096);
+  Rows wr("kint::grid::becke_weight_rows", nbl, natom, 3);
+  for (int b0 = 0; b0 < nbatch; b0 += nbl) {
+    const int nb = std::min(nbl, nbatch - b0);
+    Kokkos::parallel_for(
+        "kint::grid::becke_grad",
+        Team(nb, BK::TEAM).set_scratch_size(0, Kokkos::PerTeam(BK::scratch_bytes(natom))),
+        BK{gd.atoms, gd.points, gd.batch_offset, gd.batch_atom, ew, wr, tab.data(), natom, b0});
+    Kokkos::parallel_for(
+        "kint::grid::becke_grad_sum", Range<>(0, 3 * natom), KOKKOS_LAMBDA(const int i) {
+          const int a = i / 3, d = i % 3;
+          double v = 0.0;
+          for (int bl = 0; bl < nb; ++bl)
+            v += wr(bl, a, d);
+          out(a, d) += v;
+        });
+  }
+#else
+  ExecSpace().fence();
+  const double *pts_p = gd.points.data();
+  const double *ew_p = ew.data();
+  const double *tab_p = tab.data();
+  const int *bo_p = gd.batch_offset.data();
+  const int *ba_p = gd.batch_atom.data();
+  const auto atoms_v = gd.atoms;
+  auto eval_cell = [&](const double *dist, int C, int D, double &s, double &ds) {
+    const double *t = tab_p + 5 * (size_t(C) * natom + D);
+    const double mu = (dist[C] - dist[D]) * t[0], a = t[1];
+    double pp = (1.0 - mu) * (1.0 - a * (1.0 + mu));
+    double qq = (1.0 + mu) * (1.0 + a * (1.0 - mu));
+    double df = 1.0;
+    for (int k = 0; k < 3; ++k) {
+      df *= 1.5 * pp * qq;
+      pp = 0.5 * pp * pp * (3.0 - pp);
+      qq = 0.5 * qq * qq * (3.0 - qq);
+    }
+    s = 0.5 * pp;
+    ds = -0.5 * df * (1.0 - 2.0 * a * mu);
+  };
+#ifdef _OPENMP
+  const int nt = omp_get_max_threads();
+#else
+  const int nt = 1;
+#endif
+  std::vector<std::vector<double>> tg(nt, std::vector<double>(3 * size_t(natom), 0.0));
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt)
+#endif
+  {
+#ifdef _OPENMP
+    const int tid = omp_get_thread_num();
+#else
+    const int tid = 0;
+#endif
+    double *go = tg[tid].data();
+    std::vector<double> dist(natom), u(3 * size_t(natom)), Z(natom),
+        S(size_t(natom) * natom), DS(size_t(natom) * natom);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+    for (int b = 0; b < nbatch; ++b) {
+      const int A = ba_p[b];
+      for (int g = bo_p[b]; g < bo_p[b + 1]; ++g) {
+        const double ev = ew_p[g];
+        if (ev == 0.0)
+          continue;
+        const double *r = pts_p + 4 * size_t(g);
+        for (int C = 0; C < natom; ++C) {
+          const double dx = r[0] - atoms_v(C, 0), dy = r[1] - atoms_v(C, 1),
+                       dz = r[2] - atoms_v(C, 2);
+          const double dc = std::sqrt(dx * dx + dy * dy + dz * dz);
+          dist[C] = dc;
+          const double idc = dc > 0.0 ? 1.0 / dc : 0.0;
+          u[3 * C] = dx * idc;
+          u[3 * C + 1] = dy * idc;
+          u[3 * C + 2] = dz * idc;
+        }
+        double zo = 0.0;
+        for (int C = 0; C < natom; ++C) {
+          double p = 1.0;
+          double *sc = S.data() + size_t(C) * natom;
+          double *dsc = DS.data() + size_t(C) * natom;
+          for (int D = 0; D < natom; ++D) {
+            if (D == C) {
+              sc[D] = 1.0;
+              dsc[D] = 0.0;
+            } else {
+              double s, ds;
+              eval_cell(dist.data(), C, D, s, ds);
+              sc[D] = s;
+              dsc[D] = ds;
+              p *= s;
+            }
+          }
+          Z[C] = p;
+          if (C != A)
+            zo += p;
+        }
+        const double zs = zo + Z[A];
+        if (Z[A] <= 0.0 || zs <= 0.0)
+          continue;
+        for (int C = 0; C < natom; ++C) {
+          if (C != A && Z[C] < 1e-18 * zs)
+            continue;
+          const double f = C == A ? zo / (Z[A] * zs) : -1.0 / zs;
+          const double *sc = S.data() + size_t(C) * natom;
+          const double *dsc = DS.data() + size_t(C) * natom;
+          for (int D = 0; D < natom; ++D) {
+            if (D == C || dsc[D] == 0.0)
+              continue;
+            double excl;
+            if (sc[D] > 1e-30)
+              excl = Z[C] / sc[D];
+            else {
+              excl = 1.0;
+              for (int E = 0; E < natom; ++E)
+                if (E != D && E != C)
+                  excl *= sc[E];
+            }
+            const double c = ev * f * excl * dsc[D];
+            if (c == 0.0)
+              continue;
+            const double *pt = tab_p + 5 * (size_t(C) * natom + D);
+            const double ir = pt[0], mu = (dist[C] - dist[D]) * ir, cr = c * ir;
+            for (int k = 0; k < 3; ++k) {
+              go[3 * A + k] += cr * (u[3 * C + k] - u[3 * D + k]);
+              go[3 * C + k] += cr * (-u[3 * C + k] - mu * pt[2 + k]);
+              go[3 * D + k] += cr * (u[3 * D + k] + mu * pt[2 + k]);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (int tid = 0; tid < nt; ++tid)
+    for (int a = 0; a < natom; ++a)
+      for (int k = 0; k < 3; ++k)
+        out(a, k) += tg[tid][3 * a + k];
+#endif
+  return out;
+}
+
+} // namespace kint
