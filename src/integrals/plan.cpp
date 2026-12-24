@@ -1,6 +1,8 @@
 #include "core/dispatch.h"
+#include "core/gpu_schedule.h"
 #include "integrals/integral_plan.h"
 #include <algorithm>
+#include <kint/core/indexing.h>
 #include <stdexcept>
 
 namespace kint {
@@ -80,6 +82,35 @@ Matrix one_electron(int op, const IntegralPlan::Impl &im,
                     Kokkos::View<const double *[4], MemSpace> charges) {
   const int n = im.ao.nbf();
   Matrix out("kint::one_electron", n, n);
+#if KINT_DEVICE
+  const auto &streams = detail::gpu_streams();
+  std::vector<detail::GpuTask> tasks;
+  tasks.reserve(im.pairs.classes.size());
+  for (size_t c = 0; c < im.pairs.classes.size(); ++c) {
+    const auto [la, lb] = im.pairs.classes[c];
+    const double cost = double(im.pairs.pairs[c].extent(0)) * ncart(la) * ncart(lb) * (la + lb + 1);
+    tasks.push_back({int(c), cost, 0});
+  }
+  const auto sched = detail::schedule_lpt(std::move(tasks), int(streams.size()));
+  ExecSpace().fence();
+  for (const auto &t : sched) {
+    const size_t c = size_t(t.id);
+    const auto [la, lb] = im.pairs.classes[c];
+    const auto &sp = streams[t.stream];
+    detail::dispatch_class<max_l_ao + 1>(la, lb, [&](auto LA, auto LB) {
+      if (op == 0)
+        detail::launch_one_electron<LA(), LB(), 0>(im.ao, im.pairs.pairs[c], charges, im.boys, out,
+                                                   sp);
+      else if (op == 1)
+        detail::launch_one_electron<LA(), LB(), 1>(im.ao, im.pairs.pairs[c], charges, im.boys, out,
+                                                   sp);
+      else
+        detail::launch_one_electron<LA(), LB(), 2>(im.ao, im.pairs.pairs[c], charges, im.boys, out,
+                                                   sp);
+    });
+  }
+  detail::fence_streams(streams, int(sched.size()));
+#else
   for (size_t c = 0; c < im.pairs.classes.size(); ++c) {
     const auto [la, lb] = im.pairs.classes[c];
     detail::dispatch_class<max_l_ao + 1>(la, lb, [&](auto LA, auto LB) {
@@ -92,6 +123,7 @@ Matrix one_electron(int op, const IntegralPlan::Impl &im,
     });
   }
   Kokkos::fence();
+#endif
   return out;
 }
 
@@ -127,6 +159,27 @@ void IntegralPlan::multipole(int order, const std::array<double, 3> &origin, Ten
   const int n = im.ao.nbf(), ncomp = (order + 1) * (order + 2) * (order + 3) / 6;
   if (out.extent(0) != size_t(n) || out.extent(1) != size_t(n) || out.extent(2) != size_t(ncomp))
     throw std::invalid_argument("kint::multipole: output shape");
+#if KINT_DEVICE
+  const auto &streams = detail::gpu_streams();
+  std::vector<detail::GpuTask> tasks;
+  tasks.reserve(im.pairs.classes.size());
+  for (size_t c = 0; c < im.pairs.classes.size(); ++c) {
+    const auto [la, lb] = im.pairs.classes[c];
+    const double cost = double(im.pairs.pairs[c].extent(0)) * ncart(la) * ncart(lb) * (la + lb + 1);
+    tasks.push_back({int(c), cost, 0});
+  }
+  const auto sched = detail::schedule_lpt(std::move(tasks), int(streams.size()));
+  ExecSpace().fence();
+  for (const auto &t : sched) {
+    const size_t c = size_t(t.id);
+    const auto [la, lb] = im.pairs.classes[c];
+    detail::dispatch_class<max_l_ao + 1>(la, lb, [&](auto LA, auto LB) {
+      detail::launch_multipole<LA(), LB()>(im.ao, im.pairs.pairs[c], origin.data(), ncomp, out,
+                                           streams[t.stream]);
+    });
+  }
+  detail::fence_streams(streams, int(sched.size()));
+#else
   for (size_t c = 0; c < im.pairs.classes.size(); ++c) {
     const auto [la, lb] = im.pairs.classes[c];
     detail::dispatch_class<max_l_ao + 1>(la, lb, [&](auto LA, auto LB) {
@@ -134,24 +187,8 @@ void IntegralPlan::multipole(int order, const std::array<double, 3> &origin, Ten
     });
   }
   Kokkos::fence();
-}
-
-#if KINT_DEVICE
-namespace {
-const std::vector<ExecSpace> &coulomb_2c_streams() {
-  static std::vector<ExecSpace> *s = nullptr;
-  if (!s) {
-    s = new std::vector<ExecSpace>(
-        Kokkos::Experimental::partition_space(ExecSpace(), std::vector<int>(8, 1)));
-    Kokkos::push_finalize_hook([] {
-      delete s;
-      s = nullptr;
-    });
-  }
-  return *s;
-}
-} // namespace
 #endif
+}
 
 Matrix IntegralPlan::coulomb_2c(const Basis &aux, double omega) {
   if (aux.max_l() > max_l_aux)
@@ -161,17 +198,25 @@ Matrix IntegralPlan::coulomb_2c(const Basis &aux, double omega) {
   Matrix out(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::coulomb_2c"), aux.nbf(),
              aux.nbf());
 #if KINT_DEVICE
-  const auto &streams = coulomb_2c_streams();
-  ExecSpace().fence();
+  const auto &streams = detail::gpu_streams();
+  std::vector<detail::GpuTask> tasks;
+  tasks.reserve(cp.classes.size());
   for (size_t c = 0; c < cp.classes.size(); ++c) {
     const auto [lp, lq] = cp.classes[c];
-    const auto &sp = streams[c % streams.size()];
+    const double cost = double(cp.pairs[c].extent(0)) * ncart(lp) * ncart(lq) * (lp + lq + 1);
+    tasks.push_back({int(c), cost, 0});
+  }
+  const auto sched = detail::schedule_lpt(std::move(tasks), int(streams.size()));
+  ExecSpace().fence();
+  for (const auto &t : sched) {
+    const size_t c = size_t(t.id);
+    const auto [lp, lq] = cp.classes[c];
     detail::dispatch_class<max_l_aux + 1>(lp, lq, [&](auto LP, auto LQ) {
-      detail::launch_coulomb_2c<LP(), LQ()>(aux, cp.pairs[c], boys, out, omega * omega, sp);
+      detail::launch_coulomb_2c<LP(), LQ()>(aux, cp.pairs[c], boys, out, omega * omega,
+                                            streams[t.stream]);
     });
   }
-  for (const auto &sp : streams)
-    sp.fence();
+  detail::fence_streams(streams, int(sched.size()));
 #else
   for (size_t c = 0; c < cp.classes.size(); ++c) {
     const auto [lp, lq] = cp.classes[c];
@@ -200,12 +245,7 @@ void IntegralPlan::coulomb_3c(const Basis &aux, Tensor3 out, double omega) const
       out.extent(2) != size_t(aux.nbf()))
     throw std::invalid_argument("kint::coulomb_3c: output shape");
   const auto by_l = shells_by_l(aux);
-  for (int lc = 0; lc <= aux.max_l(); ++lc) {
-    if (by_l[lc].extent(0) == 0)
-      continue;
-    detail::coulomb_3c(lc, im.ao, aux, im.pairs, by_l[lc], im.boys, {out, {}, 0, omega * omega});
-  }
-  Kokkos::fence();
+  detail::coulomb_3c_all(im.ao, aux, im.pairs, by_l, im.boys, {out, {}, 0, omega * omega, {}, {}, {}});
 }
 
 namespace detail {
@@ -228,6 +268,63 @@ void coulomb_3c(int lc, const Basis &ao, const Basis &aux, const ClassPairs &cp,
       });
     });
   }
+}
+
+void coulomb_3c_all(const Basis &ao, const Basis &aux, const ClassPairs &cp,
+                    const std::vector<ShellList> &by_l, const BoysTable &boys, Out3c out) {
+#if KINT_DEVICE
+  const auto &streams = gpu_streams();
+  struct Item {
+    int lc;
+    size_t c;
+  };
+  std::vector<Item> items;
+  std::vector<GpuTask> tasks;
+  for (int lc = 0; lc < int(by_l.size()); ++lc) {
+    const size_t naux_l = by_l[lc].extent(0);
+    if (naux_l == 0)
+      continue;
+    for (size_t c = 0; c < cp.classes.size(); ++c) {
+      const size_t npairs = cp.pairs[c].extent(0);
+      if (npairs == 0)
+        continue;
+      const auto [la, lb] = cp.classes[c];
+      const double avg_p = (c < cp.prim_data.size() && npairs > 0)
+                               ? double(cp.prim_data[c].extent(0)) / double(npairs)
+                               : 1.0;
+      const double cost = double(npairs) * double(naux_l) * avg_p * ncart(la) * ncart(lb) *
+                          ncart(lc) * (la + lb + lc + 1);
+      tasks.push_back({int(items.size()), cost, 0});
+      items.push_back({lc, c});
+    }
+  }
+  const auto sched = schedule_lpt(std::move(tasks), int(streams.size()));
+  ExecSpace().fence();
+  for (const auto &t : sched) {
+    const auto [lc, c] = items[t.id];
+    const auto [la, lb] = cp.classes[c];
+    const auto offsets = cp.offsets.empty()
+                             ? Kokkos::View<const int64_t *, MemSpace>()
+                             : Kokkos::View<const int64_t *, MemSpace>(cp.offsets[c]);
+    Out3c co = out;
+    co.space = streams[t.stream];
+    if (c < cp.prim_off.size()) {
+      co.prim_off = cp.prim_off[c];
+      co.prim_data = cp.prim_data[c];
+    }
+    dispatch_l<max_l_aux + 1>(lc, [&](auto LC) {
+      dispatch_class<max_l_ao + 1>(la, lb, [&](auto LA, auto LB) {
+        launch_coulomb_3c<LC(), LA(), LB()>(ao, aux, cp.pairs[c], offsets, by_l[lc], boys, co);
+      });
+    });
+  }
+  fence_streams(streams, int(sched.size()));
+#else
+  for (int lc = 0; lc < int(by_l.size()); ++lc)
+    if (by_l[lc].extent(0) > 0)
+      coulomb_3c(lc, ao, aux, cp, by_l[lc], boys, out);
+  Kokkos::fence();
+#endif
 }
 
 } // namespace detail

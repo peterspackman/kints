@@ -60,7 +60,7 @@ void launch_coulomb_3c(const Basis &ao, const Basis &aux, PairList pairs,
                        const BoysTable &boys, Out3c out) {
   const bool profile = profiling();
   if (profile)
-    ExecSpace().fence();
+    out.space.fence();
   Kokkos::Timer t;
   const int64_t nitem = int64_t(pairs.extent(0)) * aux_shells.extent(0);
   const ThreeCAlgo algo = coulomb_3c_algo_runtime(LC, LA, LB);
@@ -97,7 +97,8 @@ void launch_coulomb_3c(const Basis &ao, const Basis &aux, PairList pairs,
                out.full,    out.packed,   offsets,      ao.pure(),  aux.pure(),
                out.col0,    out.omega2,   out.prim_off, out.prim_data};
         const int64_t n = nitem * (Kern::SPLIT ? nbf_shell(LC, aux.pure()) : 1);
-        Kokkos::parallel_for("kint::coulomb_3c", Range<Kokkos::IndexType<int64_t>>(0, n), k);
+        Kokkos::parallel_for("kint::coulomb_3c", Range<Kokkos::IndexType<int64_t>>(out.space, 0, n),
+                             k);
       }
     }
     if constexpr (coulomb_3c_compiled(ThreeCAlgo::Team, LC, LA, LB)) {
@@ -108,14 +109,14 @@ void launch_coulomb_3c(const Basis &ao, const Basis &aux, PairList pairs,
                out.col0,    out.omega2,   out.prim_off, out.prim_data};
         const int team = !device_build ? 1 : Kern::TEAM;
         Kokkos::parallel_for("kint::coulomb_3c_team",
-                             Teams<Kern::TEAM>(int(nitem), team)
+                             Teams<Kern::TEAM>(out.space, int(nitem), team)
                                  .set_scratch_size(0, Kokkos::PerTeam(Kern::scratch_bytes())),
                              k);
       }
     }
   }
   if (profile) {
-    ExecSpace().fence();
+    out.space.fence();
     const double s = t.seconds();
     const double nint = double(nitem) * nbf_shell(LA, ao.pure()) * nbf_shell(LB, ao.pure()) *
                         nbf_shell(LC, aux.pure());

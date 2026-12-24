@@ -197,6 +197,7 @@ struct Out3c {
   double omega2{0.0}; // erf(omega r) / r for omega2 = omega^2 > 0, else 1/r
   Kokkos::View<const int *, MemSpace> prim_off;
   Kokkos::View<const double *[12], MemSpace> prim_data;
+  ExecSpace space{};
 };
 // Per-class launchers, explicitly instantiated in generated TUs (the
 // *_impl.h headers hold the bodies; see src/CMakeLists.txt for the packing).
@@ -204,11 +205,11 @@ struct Out3c {
 // One-electron block of class (LA, LB): OP 0 overlap, 1 kinetic, 2 nuclear.
 template <int LA, int LB>
 void launch_multipole(const Basis &ao, PairList pairs, const double origin[3], int ncomp,
-                      Tensor3 out);
+                      Tensor3 out, const ExecSpace &space = ExecSpace());
 template <int LA, int LB, int OP>
 void launch_one_electron(const Basis &ao, PairList pairs,
                          Kokkos::View<const double *[4], MemSpace> charges, const BoysTable &boys,
-                         Matrix out);
+                         Matrix out, const ExecSpace &space = ExecSpace());
 // (P|Q) of class (LP, LQ).
 template <int LP, int LQ>
 void launch_coulomb_2c(const Basis &aux, PairList pairs, const BoysTable &boys, Matrix out,
@@ -222,6 +223,9 @@ void launch_coulomb_3c(const Basis &ao, const Basis &aux, PairList pairs,
 // (ab|c) for every AO class, aux shells of l == lc.
 void coulomb_3c(int lc, const Basis &ao, const Basis &aux, const ClassPairs &cp,
                 const ShellList &aux_shells, const BoysTable &boys, Out3c out);
+// (ab|c) for all aux angular momenta and AO classes together (LPT multi-stream on device).
+void coulomb_3c_all(const Basis &ao, const Basis &aux, const ClassPairs &cp,
+                    const std::vector<ShellList> &by_l, const BoysTable &boys, Out3c out);
 } // namespace detail
 
 } // namespace kint

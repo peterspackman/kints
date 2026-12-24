@@ -378,12 +378,8 @@ void DFPlan::Impl::fit() const {
   // every element is written by the 3c kernels
   B = Mat(Kokkos::view_alloc("kint::df::B", Kokkos::WithoutInitializing), cp.npf, naux);
   const auto by_l = shells_by_l(aux);
-  for (int lc = 0; lc <= aux.max_l(); ++lc) {
-    if (by_l[lc].extent(0) == 0)
-      continue;
-    detail::coulomb_3c(lc, ao, aux, cp, by_l[lc], BoysTable::instance(),
-                       {{}, B, 0, opts.omega * opts.omega});
-  }
+  detail::coulomb_3c_all(ao, aux, cp, by_l, BoysTable::instance(),
+                         {{}, B, 0, opts.omega * opts.omega, {}, {}, {}});
   ExecSpace().fence();
   t.integrals = timer.seconds();
   timer.reset();
