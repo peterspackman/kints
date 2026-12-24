@@ -43,6 +43,7 @@ struct XCPlan::Impl {
   // vxc without the potential (XCPlan::energy)
   mutable bool energy_only{false};
   mutable Workspace ws, gws; // gws: the gradient's, sized on first use
+  mutable std::vector<Workspace> host_ws; // per-thread chunk workspaces on host OpenMP
   mutable Timings t;
   mutable double electrons{0};
   mutable bool used_factors{false};

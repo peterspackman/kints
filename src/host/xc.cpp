@@ -71,7 +71,8 @@ XC::XC(const std::vector<Shell> &ao, bool pure, const std::vector<Atom> &atoms,
   im.grid = kint::MolecularGrid::from_points(ka, points, point_atom, {}, settings.partition_size);
   kint::XCOptions o;
   o.basis_threshold = settings.basis_threshold;
-  o.chunk_points = settings.chunk_points;
+  if (settings.chunk_points > 0)
+    o.chunk_points = settings.chunk_points;
   o.precision = settings.fp32_density ? kint::XCOptions::Precision::FP32
                 : settings.mixed      ? kint::XCOptions::Precision::Mixed
                                       : kint::XCOptions::Precision::FP64;

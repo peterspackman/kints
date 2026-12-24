@@ -152,5 +152,7 @@ size_t free_bytes() {
   cudaMemGetInfo(&f, &t);
   return f;
 }
+SingleThreadBlas::SingleThreadBlas() = default;
+SingleThreadBlas::~SingleThreadBlas() = default;
 
 } // namespace kint::linalg

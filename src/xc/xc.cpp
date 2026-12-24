@@ -15,12 +15,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <kint/core/workspace.h>
 #include <kint/linalg.h>
 #include <kint/xc.h>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
+#if !KINT_DEVICE && defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace kint {
 
@@ -464,6 +468,445 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
       nonlocal_terms(im);
       lap(im.t.functional);
     }
+#if !KINT_DEVICE && defined(_OPENMP)
+    if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+      const size_t cb = im.chunk_bytes(im.max_np, im.max_nf, 2);
+      const int mem_cap = int((size_t(2) << 30) / std::max<size_t>(1, cb));
+      linalg::SingleThreadBlas st_blas;
+      if (st_blas.active && mem_cap >= 2) {
+        const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+        if (int(im.host_ws.size()) < nt) {
+          im.host_ws.reserve(nt);
+          while (int(im.host_ws.size()) < nt)
+            im.host_ws.emplace_back(cb);
+        }
+        const size_t nn = size_t(nbf) * nbf;
+        std::vector<std::vector<double>> tv;
+        if (stage == 1 && !im.energy_only)
+          tv.assign(nt, std::vector<double>(nn * ns, 0.0));
+        std::vector<uint8_t> used_l_thr(nt, 0);
+        const int nchunks = int(im.chunks.size());
+        auto as = [](auto tag, auto &buf) { return reinterpret_cast<decltype(tag) *>(buf.data()); };
+        auto typed = [&](auto f) {
+          if (fp32_density)
+            f(float{});
+          else
+            f(double{});
+        };
+        const double *nl_e = im.nl ? im.nl_exc.data() : nullptr;
+        const double *nl_vr = im.nl ? im.nl_vrho.data() : nullptr;
+        const double *nl_vs = im.nl ? im.nl_vsigma.data() : nullptr;
+        double *nl_r = im.nl ? im.nl_rho.data() : nullptr;
+        double *nl_s = im.nl ? im.nl_sigma.data() : nullptr;
+        const int *shelld = im.shell.data(), *firstd = im.first.data();
+
+#pragma omp parallel num_threads(nt)
+        {
+          const int tid = omp_get_thread_num();
+          Workspace &ws = im.host_ws[tid];
+          double *vt0 = (stage == 1 && !im.energy_only) ? tv[tid].data() : nullptr;
+          double *vt1 = (vt0 && pol) ? (vt0 + nn) : nullptr;
+          std::vector<int> idx_pos, idx_neg;
+          std::vector<double> wt_pos, wt_neg;
+          idx_pos.reserve(im.max_np);
+          idx_neg.reserve(im.max_np);
+          wt_pos.reserve(im.max_np);
+          wt_neg.reserve(im.max_np);
+
+#pragma omp for schedule(dynamic, 2)
+          for (int ci = 0; ci < nchunks; ++ci) {
+            const auto &c = im.chunks[ci];
+            Workspace::Frame frame(ws);
+            const int np = c.np, nf = c.nf;
+            const size_t pf = size_t(np) * nf;
+            const int ldx = nq * np, ldf = nqf * np;
+            const bool use_l = factored && nq * R < nqf * ns * nf;
+            if (use_l)
+              used_l_thr[tid] = 1;
+            auto X = ws.take<double>(pf * nq);
+            auto F = ws.take<double>(pf * nqf * ns);
+            auto Dl = ws.take<double>(size_t(nf) * nf * ns);
+            auto Vl = ws.take<double>(size_t(nf) * nf * ns);
+            auto rho = ws.take<double>(size_t(np) * ns);
+            auto sigma = ws.take<double>(size_t(np) * 3);
+            auto exc = ws.take<double>(size_t(np));
+            auto vrho = ws.take<double>(size_t(np) * ns);
+            auto vsigma = ws.take<double>(size_t(np) * 3);
+            auto grad = ws.take<double>(size_t(np) * 3 * ns);
+            auto tau = ws.take<double>(size_t(np) * ns);
+            auto vtau = ws.take<double>(size_t(np) * ns);
+            const double *cp = ptsd + 4 * size_t(c.g0);
+            const int *fm = fmapd + c.f0;
+
+            // gather
+            typed([&](auto t) {
+              using T = decltype(t);
+              T *dl = as(t, Dl);
+              const int nc = use_l ? R : nf;
+              const int ra_l = use_l ? ra : -1;
+              for (int j = 0; j < nc; ++j) {
+                T *dst = dl + size_t(nf) * j;
+                if (ra_l >= 0) {
+                  const Matrix &Ls = j < ra_l ? L0 : L1;
+                  const int jj = j < ra_l ? j : j - ra_l;
+                  for (int i = 0; i < nf; ++i)
+                    dst[i] = T(Ls(fm[i], jj));
+                } else {
+                  const int fj = fm[j];
+                  for (int i = 0; i < nf; ++i)
+                    dst[i] = T(D0(fm[i], fj));
+                  if (pol) {
+                    T *dst1 = dl + size_t(nf) * (j + nf);
+                    for (int i = 0; i < nf; ++i)
+                      dst1[i] = T(D1(fm[i], fj));
+                  }
+                }
+              }
+            });
+
+            // collocation
+            typed([&](auto t) {
+              using T = decltype(t);
+              if (gga) {
+                using K = detail::xc::CollocationSimd<1, T>;
+                const int ntiles = (np + K::TILE - 1) / K::TILE;
+                K k{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np),
+                    as(t, X)};
+                for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+                  k(idx);
+              } else {
+                using K = detail::xc::CollocationSimd<0, T>;
+                const int ntiles = (np + K::TILE - 1) / K::TILE;
+                K k{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np),
+                    as(t, X)};
+                for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+                  k(idx);
+              }
+            });
+
+            // F = X D_loc or Y = [X; dX] L_loc
+            typed([&](auto t) {
+              using T = decltype(t);
+              const int m = use_l ? ldx : ldf, n = use_l ? R : nf * ns;
+              if constexpr (std::is_same_v<T, float>)
+                linalg::gemm(linalg::Op::N, linalg::Op::N, m, n, nf, 1.0f, as(t, X), ldx,
+                             as(t, Dl), nf, 0.0f, as(t, F), m);
+              else
+                linalg::gemm(linalg::Op::N, linalg::Op::N, m, n, nf, 1.0, X.data(), ldx, Dl.data(),
+                             nf, 0.0, F.data(), m, prec);
+            });
+
+            // density
+            {
+              const detail::xc::DensityOut out{np, ns, rho.data(), sigma.data(), grad.data(),
+                                               tau.data()};
+              typed([&](auto t) {
+                using T = decltype(t);
+                const T *x = as(t, X), *y = as(t, F);
+                constexpr int B = detail::xc::DensityBlocked<0, T>::B;
+                const int nb = (np + B - 1) / B;
+                if (use_l) {
+                  if (mgga) {
+                    detail::xc::DensityFactoredBlocked<2, T> dk{y, ldx, ra, R, out};
+                    for (int b = 0; b < nb; ++b)
+                      dk(b);
+                  } else if (gga) {
+                    detail::xc::DensityFactoredBlocked<1, T> dk{y, ldx, ra, R, out};
+                    for (int b = 0; b < nb; ++b)
+                      dk(b);
+                  } else {
+                    detail::xc::DensityFactoredBlocked<0, T> dk{y, ldx, ra, R, out};
+                    for (int b = 0; b < nb; ++b)
+                      dk(b);
+                  }
+                } else {
+                  if (mgga) {
+                    detail::xc::DensityBlocked<2, T> dk{x, y, ldx, ldf, nf, out};
+                    for (int b = 0; b < nb; ++b)
+                      dk(b);
+                  } else if (gga) {
+                    detail::xc::DensityBlocked<1, T> dk{x, y, ldx, ldf, nf, out};
+                    for (int b = 0; b < nb; ++b)
+                      dk(b);
+                  } else {
+                    detail::xc::DensityBlocked<0, T> dk{x, y, ldx, ldf, nf, out};
+                    for (int b = 0; b < nb; ++b)
+                      dk(b);
+                  }
+                }
+              });
+            }
+
+            if (stage == 0) {
+              const double *r = rho.data(), *sg = sigma.data();
+              double *nr = nl_r + c.g0, *ns_ = nl_s + c.g0;
+              for (int g = 0; g < np; ++g) {
+                if (ns == 2) {
+                  nr[g] = r[2 * g] + r[2 * g + 1];
+                  ns_[g] = sg[3 * g] + 2.0 * sg[3 * g + 1] + sg[3 * g + 2];
+                } else {
+                  nr[g] = r[g];
+                  ns_[g] = sg[g];
+                }
+              }
+              continue;
+            }
+
+            // functional
+            evaluate_terms(terms, pol, im.func.family(), np, rho.data(), sigma.data(), tau.data(),
+                           exc.data(), vrho.data(), vsigma.data(), vtau.data());
+            if (im.nl) {
+              const double *ne = nl_e + c.g0, *nvr = nl_vr + c.g0, *nvs = nl_vs + c.g0;
+              double *e = exc.data(), *vr = vrho.data(), *vs = vsigma.data();
+              for (int g = 0; g < np; ++g) {
+                e[g] += ne[g];
+                if (ns == 2) {
+                  vr[2 * g] += nvr[g];
+                  vr[2 * g + 1] += nvr[g];
+                  vs[3 * g] += nvs[g];
+                  vs[3 * g + 1] += 2.0 * nvs[g];
+                  vs[3 * g + 2] += nvs[g];
+                } else {
+                  vr[g] += nvr[g];
+                  vs[g] += nvs[g];
+                }
+              }
+            }
+            {
+              const double *r = rho.data(), *e = exc.data();
+              const int g0 = c.g0;
+              for (int g = 0; g < np; ++g) {
+                double n = r[size_t(ns) * g];
+                if (ns == 2)
+                  n += r[size_t(ns) * g + 1];
+                const double wn = cp[4 * g + 3] * n;
+                ep[g0 + g] = wn * e[g];
+                npd[g0 + g] = wn;
+              }
+            }
+            if (im.energy_only)
+              continue;
+
+            // potential & Vl = X^T W
+            auto potential_serial = [&](auto *w) {
+              using TW = std::remove_pointer_t<decltype(w)>;
+              auto coef = ws.take<double>(size_t(np) * 5 * ns);
+              TW *cf = reinterpret_cast<TW *>(coef.data());
+              typed([&](auto t) {
+                using T = decltype(t);
+                auto run = [&](auto k) {
+                  constexpr int K = decltype(k)::value;
+                  detail::xc::PotentialCoefficients<K, TW> pc{
+                      cp, vrho.data(), vsigma.data(), grad.data(), vtau.data(), np, ns, cf};
+                  for (int g = 0; g < np; ++g)
+                    pc(g);
+                  detail::xc::PotentialCols<K, TW, T> pw{as(t, X), cf, ldx, np, nf, ns, ldf, w};
+                  for (int f = 0; f < nf; ++f)
+                    pw(f);
+                };
+                if (mgga)
+                  run(std::integral_constant<int, 2>{});
+                else if (gga)
+                  run(std::integral_constant<int, 1>{});
+                else
+                  run(std::integral_constant<int, 0>{});
+              });
+            };
+            if (mixed) {
+              auto Wf = ws.take<float>(pf * nqf * ns);
+              auto Vf = ws.take<float>(size_t(nf) * nf * ns);
+              potential_serial(Wf.data());
+              const float *xf = nullptr;
+              int ldxf = ldx;
+              if (fp32_density) {
+                xf = reinterpret_cast<const float *>(X.data());
+              } else {
+                auto Xf = ws.take<float>(pf * nqf);
+                const double *x = X.data();
+                float *xo = Xf.data();
+                for (int f = 0; f < nf; ++f) {
+                  const double *xc = x + size_t(ldx) * f;
+                  float *oc = xo + size_t(ldf) * f;
+                  for (int p = 0; p < ldf; ++p)
+                    oc[p] = float(xc[p]);
+                }
+                xf = Xf.data();
+                ldxf = ldf;
+              }
+              constexpr int kb = 1024;
+              const float *vf = Vf.data();
+              double *vl = Vl.data();
+              const size_t nv = size_t(nf) * nf * ns;
+              for (int k0 = 0; k0 < ldf; k0 += kb) {
+                const int kn = std::min(kb, ldf - k0);
+                linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * ns, kn, 1.0f, xf + k0, ldxf,
+                             Wf.data() + k0, ldf, 0.0f, Vf.data(), nf);
+                if (k0 == 0)
+                  for (size_t i = 0; i < nv; ++i)
+                    vl[i] = double(vf[i]);
+                else
+                  for (size_t i = 0; i < nv; ++i)
+                    vl[i] += double(vf[i]);
+              }
+            } else {
+              auto W = ws.take<double>(pf * nqf * ns);
+              if (mgga || !gga) {
+                auto coef = ws.take<double>(size_t(np) * 5 * ns);
+                double *cf = coef.data();
+                if (mgga) {
+                  detail::xc::PotentialCoefficients<2, double> pc{
+                      cp, vrho.data(), vsigma.data(), grad.data(), vtau.data(), np, ns, cf};
+                  for (int g = 0; g < np; ++g)
+                    pc(g);
+                  double *w0_all = W.data();
+                  const double *xd = X.data();
+                  for (int f = 0; f < nf; ++f) {
+                    const double *x0 = xd + size_t(ldx) * f;
+                    const double *x1 = x0 + np, *x2 = x0 + 2 * size_t(np),
+                                 *x3 = x0 + 3 * size_t(np);
+                    for (int s = 0; s < ns; ++s) {
+                      const double *c0 = cf + size_t(5) * s * np;
+                      const double *c1 = c0 + np, *c2 = c0 + 2 * size_t(np),
+                                   *c3 = c0 + 3 * size_t(np);
+                      double *w0 = w0_all + size_t(np) * (size_t(nf) * s + f);
+                      for (int g = 0; g < np; ++g)
+                        w0[g] = c0[g] * x0[g] + c1[g] * x1[g] + c2[g] * x2[g] + c3[g] * x3[g];
+                    }
+                  }
+                } else {
+                  detail::xc::PotentialCoefficients<0, double> pc{
+                      cp, vrho.data(), vsigma.data(), grad.data(), vtau.data(), np, ns, cf};
+                  for (int g = 0; g < np; ++g)
+                    pc(g);
+                }
+                double *zbuf = mgga ? W.data() + pf * ns : W.data();
+                const double *xd = X.data();
+                const int ncomp = mgga ? 3 : 1;
+                for (int s = 0; s < ns; ++s) {
+                  const double *cs = mgga ? (cf + (size_t(5) * s + 4) * np) : (cf + size_t(s) * np);
+                  idx_pos.clear();
+                  idx_neg.clear();
+                  wt_pos.clear();
+                  wt_neg.clear();
+                  for (int g = 0; g < np; ++g) {
+                    const double v = cs[g];
+                    if (v > 0.0) {
+                      idx_pos.push_back(g);
+                      wt_pos.push_back(std::sqrt(v));
+                    } else if (v < 0.0) {
+                      idx_neg.push_back(g);
+                      wt_neg.push_back(std::sqrt(-v));
+                    }
+                  }
+                  const int npos = int(idx_pos.size()), nneg = int(idx_neg.size());
+                  const int kp = ncomp * npos, kn = ncomp * nneg;
+                  double *zp_all = zbuf;
+                  double *zn_all = zbuf + size_t(kp) * nf;
+                  const int *ipd = idx_pos.data(), *ind = idx_neg.data();
+                  const double *wpd = wt_pos.data(), *wnd = wt_neg.data();
+                  if (npos > 0 || nneg > 0) {
+                    for (int f = 0; f < nf; ++f) {
+                      const double *xf = xd + size_t(ldx) * f;
+                      if (mgga) {
+                        const double *x1 = xf + np, *x2 = xf + 2 * size_t(np),
+                                     *x3 = xf + 3 * size_t(np);
+                        if (npos > 0) {
+                          double *zp = zp_all + size_t(kp) * f;
+                          for (int k = 0; k < npos; ++k) {
+                            const int g = ipd[k];
+                            const double wt = wpd[k];
+                            zp[k] = wt * x1[g];
+                            zp[npos + k] = wt * x2[g];
+                            zp[2 * npos + k] = wt * x3[g];
+                          }
+                        }
+                        if (nneg > 0) {
+                          double *zn = zn_all + size_t(kn) * f;
+                          for (int k = 0; k < nneg; ++k) {
+                            const int g = ind[k];
+                            const double wt = wnd[k];
+                            zn[k] = wt * x1[g];
+                            zn[nneg + k] = wt * x2[g];
+                            zn[2 * nneg + k] = wt * x3[g];
+                          }
+                        }
+                      } else {
+                        if (npos > 0) {
+                          double *zp = zp_all + size_t(kp) * f;
+                          for (int k = 0; k < npos; ++k)
+                            zp[k] = wpd[k] * xf[ipd[k]];
+                        }
+                        if (nneg > 0) {
+                          double *zn = zn_all + size_t(kn) * f;
+                          for (int k = 0; k < nneg; ++k)
+                            zn[k] = wnd[k] * xf[ind[k]];
+                        }
+                      }
+                    }
+                  }
+                  double *vls = Vl.data() + size_t(nf) * nf * s;
+                  if (npos > 0)
+                    linalg::syrk_lower(linalg::Op::T, nf, kp, 1.0, zp_all, kp, 0.0, vls, nf);
+                  if (nneg > 0)
+                    linalg::syrk_lower(linalg::Op::T, nf, kn, -1.0, zn_all, kn,
+                                       npos > 0 ? 1.0 : 0.0, vls, nf);
+                  if (npos == 0 && nneg == 0) {
+                    std::memset(vls, 0, size_t(nf) * nf * sizeof(double));
+                  } else {
+                    for (int j = 0; j < nf; ++j)
+                      for (int i = 0; i < j; ++i)
+                        vls[i + size_t(nf) * j] = vls[j + size_t(nf) * i];
+                  }
+                }
+                if (mgga)
+                  linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * ns, np, 1.0, X.data(), ldx,
+                               W.data(), np, 1.0, Vl.data(), nf, prec);
+              } else {
+                potential_serial(W.data());
+                linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * ns, ldf, 1.0, X.data(), ldx,
+                             W.data(), ldf, 0.0, Vl.data(), nf, prec);
+              }
+            }
+
+            // scatter into thread-local V accumulator
+            const double *vl = Vl.data();
+            for (int j = 0; j < nf; ++j) {
+              const size_t col = size_t(nbf) * fm[j];
+              double *dst0 = vt0 + col;
+              const double *src0 = vl + size_t(nf) * j;
+              for (int i = 0; i < nf; ++i)
+                dst0[fm[i]] += src0[i];
+              if (pol) {
+                double *dst1 = vt1 + col;
+                const double *src1 = vl + size_t(nf) * (j + nf);
+                for (int i = 0; i < nf; ++i)
+                  dst1[fm[i]] += src1[i];
+              }
+            }
+          }
+        }
+        for (uint8_t u : used_l_thr)
+          im.used_factors |= (u != 0);
+        if (stage == 1 && !im.energy_only) {
+          Kokkos::parallel_for("kint::xc::reduce_v", Range<>(0, nbf), [&](const int j) {
+            const size_t col = size_t(nbf) * j;
+            for (int tid = 0; tid < nt; ++tid) {
+              const double *s0 = tv[tid].data() + col;
+              for (int i = 0; i < nbf; ++i)
+                V0(i, j) += s0[i];
+              if (pol) {
+                const double *s1 = tv[tid].data() + nn + col;
+                for (int i = 0; i < nbf; ++i)
+                  V1(i, j) += s1[i];
+              }
+            }
+          });
+        }
+        lap(im.t.products);
+        continue;
+      }
+    }
+#endif
     for (const auto &c : im.chunks) {
       Workspace::Frame frame(im.ws);
       const int np = c.np, nf = c.nf;
@@ -1342,8 +1785,6 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
   size_t need = 0;
   for (const auto &c : im.chunks)
     need = std::max(need, bytes(block_points(c), c.nf));
-  if (im.gws.capacity() < need)
-    im.gws = Workspace(need);
 
   const detail::xc::Terms terms = detail::xc::terms_of(im.func.terms());
   const Basis::Device bs = im.ao.device();
@@ -1357,6 +1798,314 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
   double *ep = im.epoint.data(), *edd = ed.data(), *gfd = Gf.data(), *gpd = Gp.data();
   Kokkos::deep_copy(im.epoint, 0.0);
 
+#if !KINT_DEVICE && defined(_OPENMP)
+  bool did_chunk_parallel = false;
+  if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+    // Fused host path omits the 3 * np * nf intermediate C buffer.
+    auto hbytes = [&](int np, int nf) {
+      const size_t pf = size_t(np) * nf;
+      return Workspace::bytes_for<double>(pf * nq) +
+             Workspace::bytes_for<double>(pf * nqf * ns) +
+             (gga ? 2 * Workspace::bytes_for<double>(pf * ns) : size_t(0)) +
+             Workspace::bytes_for<double>(size_t(nf) * nf * ns) +
+             Workspace::bytes_for<double>(size_t(np) * (3 * ns + 3 + 1 + ns + 3 + 3 * ns)) +
+             Workspace::bytes_for<double>(size_t(np) * (5 * ns + 3)) + 4096;
+    };
+    size_t hneed = 0;
+    for (const auto &c : im.chunks)
+      hneed = std::max(hneed, hbytes(block_points(c), c.nf));
+    const int mem_cap = int((size_t(2) << 30) / std::max<size_t>(1, hneed));
+    linalg::SingleThreadBlas st_blas;
+    if (st_blas.active && mem_cap >= 2) {
+      did_chunk_parallel = true;
+      const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+      std::vector<Workspace> tws;
+      tws.reserve(nt);
+      for (int t = 0; t < nt; ++t)
+        tws.emplace_back(hneed);
+      std::vector<std::vector<double>> tgf(nt, std::vector<double>(3 * size_t(nbf), 0.0));
+      const int nchunks = int(im.chunks.size());
+      const int *shelld = im.shell.data(), *firstd = im.first.data();
+      const double *nl_e = im.nl ? im.nl_exc.data() : nullptr;
+      const double *nl_vr = im.nl ? im.nl_vrho.data() : nullptr;
+      const double *nl_vs = im.nl ? im.nl_vsigma.data() : nullptr;
+
+#pragma omp parallel num_threads(nt)
+      {
+        const int tid = omp_get_thread_num();
+        Workspace &ws = tws[tid];
+        double *gft = tgf[tid].data();
+
+#pragma omp for schedule(dynamic, 2)
+        for (int ci = 0; ci < nchunks; ++ci) {
+          const auto &c = im.chunks[ci];
+          const int nf = c.nf;
+          const int *fm = fmapd + c.f0;
+          const int npb = block_points(c);
+          Workspace::Frame chunk_frame(ws);
+          auto Dl = ws.take<double>(size_t(nf) * nf * ns);
+          {
+            double *dl = Dl.data();
+            for (int j = 0; j < nf; ++j) {
+              const int fj = fm[j];
+              double *dst0 = dl + size_t(nf) * j;
+              for (int i = 0; i < nf; ++i)
+                dst0[i] = D0(fm[i], fj);
+              if (pol) {
+                double *dst1 = dl + size_t(nf) * (j + nf);
+                for (int i = 0; i < nf; ++i)
+                  dst1[i] = D1(fm[i], fj);
+              }
+            }
+          }
+          for (int p0 = 0; p0 < c.np; p0 += npb) {
+            Workspace::Frame frame(ws);
+            const int np = std::min(npb, c.np - p0);
+            const size_t pf = size_t(np) * nf;
+            const int ldx = nq * np, ldf = nqf * np;
+            const int g0 = c.g0 + p0;
+            auto X = ws.take<double>(pf * nq);
+            auto F = ws.take<double>(pf * nqf * ns);
+            auto rho = ws.take<double>(size_t(np) * ns);
+            auto sigma = ws.take<double>(size_t(np) * 3);
+            auto exc = ws.take<double>(size_t(np));
+            auto vrho = ws.take<double>(size_t(np) * ns);
+            auto vsigma = ws.take<double>(size_t(np) * 3);
+            auto grad = ws.take<double>(size_t(np) * 3 * ns);
+            auto tau = ws.take<double>(size_t(np) * ns);
+            auto vtau = ws.take<double>(size_t(np) * ns);
+            auto gpb = ws.take<double>(size_t(np) * 3);
+            const double *cp = ptsd + 4 * size_t(g0);
+
+            // collocation (order 2 for GGA/mGGA, order 1 for LDA)
+            if (gga) {
+              using K = detail::xc::CollocationSimd<2, double>;
+              const int ntiles = (np + K::TILE - 1) / K::TILE;
+              K k{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np),
+                  X.data()};
+              for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+                k(idx);
+            } else {
+              using K = detail::xc::CollocationSimd<1, double>;
+              const int ntiles = (np + K::TILE - 1) / K::TILE;
+              K k{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np),
+                  X.data()};
+              for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+                k(idx);
+            }
+
+            linalg::gemm(linalg::Op::N, linalg::Op::N, ldf, nf * ns, nf, 1.0, X.data(), ldx,
+                         Dl.data(), nf, 0.0, F.data(), ldf, prec);
+
+            // density
+            {
+              const detail::xc::DensityOut out{np, ns, rho.data(), sigma.data(), grad.data(),
+                                               tau.data()};
+              constexpr int B = detail::xc::DensityBlocked<0, double>::B;
+              const int nb = (np + B - 1) / B;
+              if (mgga) {
+                detail::xc::DensityBlocked<2> dk{X.data(), F.data(), ldx, ldf, nf, out};
+                for (int b = 0; b < nb; ++b)
+                  dk(b);
+              } else if (gga) {
+                detail::xc::DensityBlocked<1> dk{X.data(), F.data(), ldx, ldf, nf, out};
+                for (int b = 0; b < nb; ++b)
+                  dk(b);
+              } else {
+                detail::xc::DensityBlocked<0> dk{X.data(), F.data(), ldx, ldf, nf, out};
+                for (int b = 0; b < nb; ++b)
+                  dk(b);
+              }
+            }
+
+            // functional
+            evaluate_terms(terms, pol, im.func.family(), np, rho.data(), sigma.data(), tau.data(),
+                           exc.data(), vrho.data(), vsigma.data(), vtau.data());
+            if (im.nl) {
+              const double *ne = nl_e + g0, *nvr = nl_vr + g0, *nvs = nl_vs + g0;
+              double *e = exc.data(), *vr = vrho.data(), *vs = vsigma.data();
+              for (int g = 0; g < np; ++g) {
+                e[g] += ne[g];
+                if (ns == 2) {
+                  vr[2 * g] += nvr[g];
+                  vr[2 * g + 1] += nvr[g];
+                  vs[3 * g] += nvs[g];
+                  vs[3 * g + 1] += 2.0 * nvs[g];
+                  vs[3 * g + 2] += nvs[g];
+                } else {
+                  vr[g] += nvr[g];
+                  vs[g] += nvs[g];
+                }
+              }
+            }
+            {
+              const double *r = rho.data(), *e = exc.data();
+              for (int g = 0; g < np; ++g) {
+                double n = r[size_t(ns) * g];
+                if (ns == 2)
+                  n += r[size_t(ns) * g + 1];
+                ep[g0 + g] = cp[4 * g + 3] * n * e[g];
+                edd[g0 + g] = n * e[g];
+              }
+            }
+
+            double *gp0 = gpb.data(), *gp1 = gp0 + np, *gp2 = gp1 + np;
+            std::memset(gp0, 0, size_t(np) * 3 * sizeof(double));
+            const double *xd = X.data(), *fd = F.data();
+
+            if (gga) {
+              auto W = ws.take<double>(pf * ns);
+              auto B = ws.take<double>(pf * ns);
+              auto coef = ws.take<double>(size_t(np) * 4 * ns);
+              double *cf = coef.data();
+              detail::xc::PotentialCoefficients<1, double> pc{
+                  cp, vrho.data(), vsigma.data(), grad.data(), nullptr, np, ns, cf};
+              for (int g = 0; g < np; ++g)
+                pc(g);
+              detail::xc::PotentialCols<1, double, double> pw{xd, cf, ldx, np, nf, ns, np,
+                                                              W.data()};
+              for (int f = 0; f < nf; ++f)
+                pw(f);
+              for (int s = 0; s < ns; ++s)
+                linalg::gemm(linalg::Op::N, linalg::Op::N, np, nf, nf, 1.0, W.data() + pf * s, np,
+                             Dl.data() + size_t(nf) * nf * s, nf, 0.0, B.data() + pf * s, np, prec);
+
+              auto vtb = ws.take<double>(mgga ? size_t(np) * ns : size_t(0));
+              double *vtd = mgga ? vtb.data() : nullptr;
+              if (mgga) {
+                const double *vt_in = vtau.data();
+                for (int g = 0; g < np; ++g) {
+                  const double hw = 0.5 * cp[4 * g + 3];
+                  for (int s = 0; s < ns; ++s)
+                    vtd[size_t(s) * np + g] = hw * vt_in[size_t(ns) * g + s];
+                }
+              }
+
+              const double *bd = B.data();
+              for (int f = 0; f < nf; ++f) {
+                const double *xf = xd + size_t(ldx) * f;
+                const double *dx0 = xf + np, *dx1 = xf + 2 * size_t(np),
+                             *dx2 = xf + 3 * size_t(np);
+                const double *h0 = xf + 4 * size_t(np), *h1 = xf + 5 * size_t(np),
+                             *h2 = xf + 6 * size_t(np), *h3 = xf + 7 * size_t(np),
+                             *h4 = xf + 8 * size_t(np), *h5 = xf + 9 * size_t(np);
+                double gf0 = 0.0, gf1 = 0.0, gf2 = 0.0;
+                for (int s = 0; s < ns; ++s) {
+                  const double *cs = cf + size_t(4) * s * np;
+                  const double *vr = cs, *fj0 = cs + np, *fj1 = cs + 2 * size_t(np),
+                               *fj2 = cs + 3 * size_t(np);
+                  const double *fs = fd + size_t(ldf) * nf * s + size_t(ldf) * f;
+                  const double *bs_f = bd + pf * s + size_t(np) * f;
+                  if (mgga) {
+                    const double *vt = vtd + size_t(s) * np;
+                    const double *G0 = fs + np, *G1 = fs + 2 * size_t(np),
+                                 *G2 = fs + 3 * size_t(np);
+                    for (int g = 0; g < np; ++g) {
+                      const double a0 = fj0[g], a1 = fj1[g], a2 = fj2[g];
+                      const double hx = h0[g] * a0 + h1[g] * a1 + h2[g] * a2;
+                      const double hy = h1[g] * a0 + h3[g] * a1 + h4[g] * a2;
+                      const double hz = h2[g] * a0 + h4[g] * a1 + h5[g] * a2;
+                      const double Fs = fs[g], Bs = bs_f[g], vtg = vt[g];
+                      const double g0v = G0[g], g1v = G1[g], g2v = G2[g];
+                      const double c0v = dx0[g] * Bs + (dx0[g] * vr[g] + hx) * Fs +
+                                         vtg * (h0[g] * g0v + h1[g] * g1v + h2[g] * g2v);
+                      const double c1v = dx1[g] * Bs + (dx1[g] * vr[g] + hy) * Fs +
+                                         vtg * (h1[g] * g0v + h3[g] * g1v + h4[g] * g2v);
+                      const double c2v = dx2[g] * Bs + (dx2[g] * vr[g] + hz) * Fs +
+                                         vtg * (h2[g] * g0v + h4[g] * g1v + h5[g] * g2v);
+                      gf0 += c0v;
+                      gf1 += c1v;
+                      gf2 += c2v;
+                      gp0[g] += c0v;
+                      gp1[g] += c1v;
+                      gp2[g] += c2v;
+                    }
+                  } else {
+                    for (int g = 0; g < np; ++g) {
+                      const double a0 = fj0[g], a1 = fj1[g], a2 = fj2[g];
+                      const double hx = h0[g] * a0 + h1[g] * a1 + h2[g] * a2;
+                      const double hy = h1[g] * a0 + h3[g] * a1 + h4[g] * a2;
+                      const double hz = h2[g] * a0 + h4[g] * a1 + h5[g] * a2;
+                      const double Fs = fs[g], Bs = bs_f[g], vrg = vr[g];
+                      const double c0v = dx0[g] * Bs + (dx0[g] * vrg + hx) * Fs;
+                      const double c1v = dx1[g] * Bs + (dx1[g] * vrg + hy) * Fs;
+                      const double c2v = dx2[g] * Bs + (dx2[g] * vrg + hz) * Fs;
+                      gf0 += c0v;
+                      gf1 += c1v;
+                      gf2 += c2v;
+                      gp0[g] += c0v;
+                      gp1[g] += c1v;
+                      gp2[g] += c2v;
+                    }
+                  }
+                }
+                const size_t off = 3 * size_t(fm[f]);
+                gft[off] += gf0;
+                gft[off + 1] += gf1;
+                gft[off + 2] += gf2;
+              }
+            } else {
+              auto vrb = ws.take<double>(size_t(np) * ns);
+              double *vrd = vrb.data();
+              const double *vr_in = vrho.data();
+              for (int g = 0; g < np; ++g) {
+                const double w = cp[4 * g + 3];
+                for (int s = 0; s < ns; ++s)
+                  vrd[size_t(s) * np + g] = w * vr_in[size_t(ns) * g + s];
+              }
+              for (int f = 0; f < nf; ++f) {
+                const double *xf = xd + size_t(ldx) * f;
+                const double *dx0 = xf + np, *dx1 = xf + 2 * size_t(np),
+                             *dx2 = xf + 3 * size_t(np);
+                double gf0 = 0.0, gf1 = 0.0, gf2 = 0.0;
+                for (int s = 0; s < ns; ++s) {
+                  const double *vr = vrd + size_t(s) * np;
+                  const double *fs = fd + size_t(ldf) * nf * s + size_t(ldf) * f;
+                  for (int g = 0; g < np; ++g) {
+                    const double t0 = vr[g] * fs[g];
+                    const double c0v = dx0[g] * t0;
+                    const double c1v = dx1[g] * t0;
+                    const double c2v = dx2[g] * t0;
+                    gf0 += c0v;
+                    gf1 += c1v;
+                    gf2 += c2v;
+                    gp0[g] += c0v;
+                    gp1[g] += c1v;
+                    gp2[g] += c2v;
+                  }
+                }
+                const size_t off = 3 * size_t(fm[f]);
+                gft[off] += gf0;
+                gft[off + 1] += gf1;
+                gft[off + 2] += gf2;
+              }
+            }
+
+            double *gp_out = gpd + 3 * size_t(g0);
+            for (int g = 0; g < np; ++g) {
+              gp_out[3 * size_t(g)] = gp0[g];
+              gp_out[3 * size_t(g) + 1] = gp1[g];
+              gp_out[3 * size_t(g) + 2] = gp2[g];
+            }
+          }
+        }
+      }
+
+      for (int tid = 0; tid < nt; ++tid) {
+        const double *s = tgf[tid].data();
+        for (size_t i = 0; i < 3 * size_t(nbf); ++i)
+          gfd[i] += s[i];
+      }
+    }
+  }
+  if (!did_chunk_parallel) {
+    if (im.gws.capacity() < need)
+      im.gws = Workspace(need);
+#else
+  {
+    if (im.gws.capacity() < need)
+      im.gws = Workspace(need);
+#endif
   for (const auto &c : im.chunks) {
     const int nf = c.nf;
     const int *fm = fmapd + c.f0;
@@ -1526,6 +2275,7 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
       Kokkos::parallel_for("kint::xc::point_sums", Range<>(0, np),
                            detail::xc::PointSums{C.data(), np, nf, gpd + 3 * size_t(g0)});
     }
+  }
   }
 
   if (im.nl) {

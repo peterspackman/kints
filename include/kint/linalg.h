@@ -65,4 +65,16 @@ size_t free_bytes();
 // True when Precision::FP64Emulated actually emulates on this device.
 bool has_fp64_emulation();
 
+// Temporarily sets the host BLAS thread count to 1 while in scope (no-op on
+// device backends or if the host BLAS exposes no runtime thread control).
+// `active` is true when host BLAS is confirmed single-threaded in scope.
+struct SingleThreadBlas {
+  int prev{0};
+  bool active{false};
+  SingleThreadBlas();
+  ~SingleThreadBlas();
+  SingleThreadBlas(const SingleThreadBlas &) = delete;
+  SingleThreadBlas &operator=(const SingleThreadBlas &) = delete;
+};
+
 } // namespace kint::linalg

@@ -5,6 +5,10 @@
 #include "xc/xc_eval.h"
 #include "xc/xc_functionals.h"
 #include "xc/xc_functionals_mgga.h"
+#include <vector>
+#if !KINT_DEVICE && defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace kint::detail::xc {
 
@@ -171,6 +175,41 @@ template <bool POL, Family FAM> struct EvaluateKernel {
 template <bool POL, Family FAM>
 void evaluate(const Terms &t, int n, const double *rho, const double *sigma, const double *tau,
               double *exc, double *vrho, double *vsigma, double *vtau) {
+#if !KINT_DEVICE && defined(_OPENMP)
+  if (omp_in_parallel()) {
+    if constexpr (FAM == Family::MGGA) {
+      Terms tm{}, tg{};
+      for (int k = 0; k < t.n; ++k) {
+        Terms &dst = family(t.id[k]) == Family::MGGA ? tm : tg;
+        dst.id[dst.n] = t.id[k];
+        dst.f[dst.n] = t.f[k];
+        dst.omega[dst.n] = t.omega[k];
+        ++dst.n;
+      }
+      EvaluateKernel<POL, FAM> km{tm, rho, sigma, tau, exc, vrho, vsigma, vtau};
+      for (int i = 0; i < n; ++i)
+        km(i);
+      if (tg.n > 0) {
+        constexpr int NS = POL ? 2 : 1, NG = POL ? 3 : 1;
+        std::vector<double> eg(n), vrg(size_t(NS) * n), vsg(size_t(NG) * n);
+        evaluate<POL, Family::GGA>(tg, n, rho, sigma, nullptr, eg.data(), vrg.data(), vsg.data(),
+                                   nullptr);
+        for (int i = 0; i < n; ++i) {
+          exc[i] += eg[i];
+          for (int q = 0; q < NS; ++q)
+            vrho[size_t(NS) * i + q] += vrg[size_t(NS) * i + q];
+          for (int q = 0; q < NG; ++q)
+            vsigma[size_t(NG) * i + q] += vsg[size_t(NG) * i + q];
+        }
+      }
+    } else {
+      EvaluateKernel<POL, FAM> ek{t, rho, sigma, tau, exc, vrho, vsigma, vtau};
+      for (int i = 0; i < n; ++i)
+        ek(i);
+    }
+    return;
+  }
+#endif
   if constexpr (FAM == Family::MGGA) {
     Terms tm{}, tg{};
     for (int k = 0; k < t.n; ++k) {

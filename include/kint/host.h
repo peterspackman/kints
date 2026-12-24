@@ -293,7 +293,8 @@ public:
     // Basis functions below this magnitude over a chunk of points are left
     // out of it.
     double basis_threshold{1e-12};
-    int chunk_points{8192};
+    // Points per chunk (0: backend default — 8192 on device, 256 on host).
+    int chunk_points{0};
     // The potential's GEMM, and VV10's pair sums, in fp32 (density,
     // functional and energy fp64).
     bool mixed{false};
