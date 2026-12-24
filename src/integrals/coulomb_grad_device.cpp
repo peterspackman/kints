@@ -81,17 +81,16 @@ Matrix df_gradient_device(const ERIPlan::Impl *ao, const ERIPlan::Impl &kim, con
   if (gmax == 0.0)
     return out;
   const double cut = threshold / (2.0 * gmax), cut32 = fp32 / (2.0 * gmax);
-  // the classes with their E tables, for this call only
+  // Cache E tables on the AO plan (reused across aux chunks in mo_3c_gradient);
+  // aux plan tables are built on the local kdev copy.
   auto kdev = kim.dev;
   for (auto &c : kdev)
     eri_make_tables(c, aux.pure(), false, cut32 > cut);
-  std::vector<EriDevClass> bown;
   if (three) {
-    bown = bim.dev;
-    for (auto &c : bown)
+    for (auto &c : bim.dev)
       eri_make_tables(c, bim.ao.pure(), bim.pure_b(), cut32 > cut);
   }
-  const auto &bdev = three ? bown : kdev;
+  const auto &bdev = three ? bim.dev : kdev;
   lap("setup");
   // per bra pair: d/dX, d/dA + d/dB, energy
   std::vector<int> off(bdev.size() + 1, 0);

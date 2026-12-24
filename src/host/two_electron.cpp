@@ -197,16 +197,19 @@ struct Mo3cWork {
       : big(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c"), size_t(n) * n * nf),
         a(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c_a"), size_t(o) * n * nf),
         b(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c_b"), size_t(o) * n * nf),
-        ws(device_fp64_weak ? ozaki_bytes : 0) {}
+        ws(device_fp64_weak && !linalg::has_fp64_emulation() ? ozaki_bytes : 0) {}
 };
 
-// C = op(A) B: on devices with weak fp64, above 2e10 flops and k >= 256 by
-// the Ozaki scheme with 16 moduli (~fp64 accuracy), op(A) prepared once and
-// B and C taken in column chunks that fit ws; else a native GEMM. (Below
-// k ~ 256 the 16 int32 partial products per element cost more traffic
-// than the fp64 arithmetic they replace.)
+// C = op(A) B: on devices with weak fp64, use vendor FP64 emulation when
+// available (fast at all k), else the Ozaki scheme above 2e10 flops and
+// k >= 256; otherwise native GEMM.
 void gemm_big(linalg::Op ta, int m, int n, int k, const double *A, int lda, const double *B,
               int ldb, double *C, int ldc, Workspace &ws) {
+  if (device_fp64_weak && linalg::has_fp64_emulation()) {
+    linalg::gemm(ta, linalg::Op::N, m, n, k, 1.0, A, lda, B, ldb, 0.0, C, ldc,
+                 linalg::Precision::FP64Emulated);
+    return;
+  }
   constexpr int nmod = 16;
   if (!device_fp64_weak || k < 256 || 2.0 * m * double(n) * k <= 2e10) {
     linalg::gemm(ta, linalg::Op::N, m, n, k, 1.0, A, lda, B, ldb, 0.0, C, ldc);
@@ -307,8 +310,10 @@ bool TwoElectron::df_exchange_gradient(const double *C, int o, double *grad, int
   // and the Ozaki workspace;
   // few chunks, as each rebuilds its pair data
   const size_t oo = size_t(o) * o;
-  const size_t xbytes = oo * na * sizeof(double) + (device_fp64_weak ? Mo3cWork::ozaki_bytes : 0),
-               fb = linalg::free_bytes();
+  const bool use_emul = device_fp64_weak && linalg::has_fp64_emulation();
+  const size_t xbytes =
+      oo * na * sizeof(double) + (device_fp64_weak && !use_emul ? Mo3cWork::ozaki_bytes : 0);
+  const size_t fb = linalg::free_bytes();
   const double per = sizeof(double) * (1.0 + 2.0 * o / std::max(n, 1)); // bytes per n n nf entry
   const size_t budget =
       std::max<size_t>(size_t(1) << 24, size_t(0.5 * double(fb > xbytes ? fb - xbytes : 0) / per));
@@ -329,8 +334,58 @@ bool TwoElectron::df_exchange_gradient(const double *C, int o, double *grad, int
       Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::X"), oo * na);
   for (const auto &[s0, s1] : chunks)
     mo_3c(*im.plan, im.aux_range(s0, s1), Cd, o, X.data() + oo * off[s0], work, omega);
-  linalg::trsm_lower(linalg::Side::Right, Op::T, int(oo), na, 1.0, L.data(), na, X.data(), int(oo));
-  linalg::trsm_lower(linalg::Side::Right, Op::N, int(oo), na, 1.0, L.data(), na, X.data(), int(oo));
+  if (use_emul && oo > size_t(na) && na >= 128) {
+    // Invert lower-triangular L once (small TRSM) and apply X <- X L^-T L^-1
+    // via two blocked FP64Emulated GEMM sweeps (preserving Cholesky conditioning).
+    kint::Matrix Linv(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::Linv"), na, na);
+    Kokkos::parallel_for(
+        "kint::host::eye",
+        Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {na, na}),
+        KOKKOS_LAMBDA(const int i, const int j) { Linv(i, j) = i == j ? 1.0 : 0.0; });
+    linalg::trsm_lower(linalg::Side::Left, Op::N, na, na, 1.0, L.data(), na, Linv.data(), na);
+    const size_t free_b = linalg::free_bytes();
+    const int nb = int(std::clamp<size_t>(
+        free_b / std::max<size_t>(1, size_t(32) * oo), size_t(256), size_t(1024)));
+    Kokkos::View<double *, MemSpace> tmp(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::solve_tmp"),
+        oo * size_t(std::min(nb, na)));
+    const double *U = Linv.data();
+    // Pass 1: X <- X L^-T (right-to-left)
+    for (int j1 = na; j1 > 0;) {
+      const int j0 = std::max(0, j1 - nb), nj = j1 - j0;
+      double *Xj = X.data() + oo * j0;
+      const size_t elems = oo * nj;
+      Kokkos::deep_copy(Kokkos::subview(tmp, std::make_pair(size_t(0), elems)),
+                        Kokkos::View<const double *, MemSpace,
+                                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>(Xj, elems));
+      linalg::gemm(Op::N, Op::T, int(oo), nj, nj, 1.0, tmp.data(), int(oo),
+                   U + j0 + size_t(na) * j0, na, 0.0, Xj, int(oo), linalg::Precision::FP64Emulated);
+      if (j0 > 0)
+        linalg::gemm(Op::N, Op::T, int(oo), nj, j0, 1.0, X.data(), int(oo), U + j0, na, 1.0, Xj,
+                     int(oo), linalg::Precision::FP64Emulated);
+      j1 = j0;
+    }
+    // Pass 2: X <- X L^-1 (left-to-right)
+    for (int j0 = 0; j0 < na; j0 += nb) {
+      const int nj = std::min(nb, na - j0), j1 = j0 + nj, rem = na - j1;
+      double *Xj = X.data() + oo * j0;
+      const size_t elems = oo * nj;
+      Kokkos::deep_copy(Kokkos::subview(tmp, std::make_pair(size_t(0), elems)),
+                        Kokkos::View<const double *, MemSpace,
+                                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>(Xj, elems));
+      linalg::gemm(Op::N, Op::N, int(oo), nj, nj, 1.0, tmp.data(), int(oo),
+                   U + j0 + size_t(na) * j0, na, 0.0, Xj, int(oo), linalg::Precision::FP64Emulated);
+      if (rem > 0)
+        linalg::gemm(Op::N, Op::N, int(oo), nj, rem, 1.0, X.data() + oo * j1, int(oo),
+                     U + j1 + size_t(na) * j0, na, 1.0, Xj, int(oo),
+                     linalg::Precision::FP64Emulated);
+    }
+  } else {
+    linalg::trsm_lower(linalg::Side::Right, Op::T, int(oo), na, 1.0, L.data(), na, X.data(),
+                       int(oo));
+    linalg::trsm_lower(linalg::Side::Right, Op::N, int(oo), na, 1.0, L.data(), na, X.data(),
+                       int(oo));
+  }
   L = {};
   // 2 sum_P G^P d(..|P)
   for (const auto &[s0, s1] : chunks) {
@@ -346,14 +401,25 @@ bool TwoElectron::df_exchange_gradient(const double *C, int o, double *grad, int
   }
   // - sum_PQ (c c^T)_PQ dV_PQ, c c^T = X^T X
   kint::Matrix M(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::ccT"), na, na);
-  if (ozaki_moduli < 0)
-    ozaki_moduli = device_fp64_weak && 2.0 * na * double(na) * double(oo) > 2e10 ? 16 : 0;
-  if (ozaki_moduli > 0)
+  if (ozaki_moduli > 0) {
     ozaki::gemm(Op::T, Op::N, na, na, int(oo), 1.0, X.data(), int(oo), X.data(), int(oo), 0.0,
                 M.data(), na, ozaki_moduli);
-  else
+  } else if (use_emul) {
+    linalg::gemm(Op::T, Op::N, na, na, int(oo), 1.0, X.data(), int(oo), X.data(), int(oo), 0.0,
+                 M.data(), na, linalg::Precision::FP64Emulated);
+  } else if constexpr (!device_build) {
+    linalg::syrk_lower(Op::T, na, int(oo), 1.0, X.data(), int(oo), 0.0, M.data(), na);
+    Kokkos::parallel_for("kint::host::sym_ccT", Range<>(0, na), [=](const int j) {
+      for (int i = 0; i < j; ++i)
+        M(i, j) = M(j, i);
+    });
+  } else if (device_fp64_weak && 2.0 * na * double(na) * double(oo) > 2e10) {
+    ozaki::gemm(Op::T, Op::N, na, na, int(oo), 1.0, X.data(), int(oo), X.data(), int(oo), 0.0,
+                M.data(), na, 16);
+  } else {
     linalg::gemm(Op::T, Op::N, na, na, int(oo), 1.0, X.data(), int(oo), X.data(), int(oo), 0.0,
                  M.data(), na);
+  }
   X = {};
   const auto g2 = Kokkos::create_mirror_view_and_copy(
       Kokkos::HostSpace{}, kint::IntegralPlan::coulomb_2c_gradient(im.aux, M, im.fp32, omega));
