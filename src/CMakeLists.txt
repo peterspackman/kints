@@ -18,7 +18,7 @@ set(KINT_SOURCES
   ecp/ecp.cpp
   eri/eri.cpp
   df/df.cpp df/srij.cpp
-  cosx/cosx.cpp
+  cosx/cosx.cpp cosx/cosx_hess_device.cpp
   xc/xc.cpp xc/xc_hessian.cpp xc/xc_hessian_common.cpp xc/xc_hessian_gga.cpp
   xc/xc_hessian_gga_pol.cpp xc/xc_hessian_mgga.cpp xc/xc_hessian_mgga_pol.cpp
   xc/xc_functional.cpp xc/xc_functional_lda.cpp xc/xc_functional_gga.cpp
@@ -28,7 +28,7 @@ set(KINT_SOURCES
   linalg/ozaki.cpp)
 if(KINT_DEVICE_BACKEND)
   list(APPEND KINT_SOURCES eri/eri_device.cpp integrals/coulomb_grad_device.cpp
-       cosx/cosx_grad_device.cpp cosx/cosx_hess_device.cpp)
+       cosx/cosx_grad_device.cpp)
 else()
   list(APPEND KINT_SOURCES eri/eri_host.cpp integrals/coulomb_grad_host.cpp
        cosx/cosx_grad_host.cpp)

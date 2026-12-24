@@ -262,14 +262,14 @@ COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &Co, const Matrix &B
   // the second derivatives' rows: about a thousand teams per class launch,
   // as far as ~512 MB of rows allow
   const size_t rowsz = size_t(n3) * n3;
-  constexpr int NW = 4; // warps per second-derivative team, a row each
+  constexpr int NW = device_build ? 4 : 1; // warps per second-derivative team, a row each
   const int nseg = std::clamp(
-      int(std::min<size_t>(1024 / std::max(nbmax, 1),
+      int(std::min<size_t>((device_build ? 1024 : 64) / std::max(nbmax, 1),
                            (size_t(512) << 20) /
                                (sizeof(double) * NW * rowsz * std::max(nbmax, 1)))),
       1, 64);
   DV rows = dv("hess_rows", size_t(nbmax) * nseg * NW * rowsz);
-  const int team = std::min(256, (maxb + 31) / 32 * 32);
+  const int team = device_build ? std::min(256, (maxb + 31) / 32 * 32) : 1;
 
   double tphase[12] = {};
   Kokkos::Timer timer;
