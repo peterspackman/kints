@@ -202,11 +202,11 @@ template <int DERIV, typename T = double> struct Collocation {
 };
 
 #if !KINT_DEVICE
-// Host SIMD collocation (DERIV = 0, 1, 2): processes simd::W consecutive grid
-// points per shell in tiles of TILE points so shell metadata is loaded once
-// and stores are contiguous unit-stride vectors with zero false sharing.
+// Host SIMD collocation (DERIV = 0, 1, 2, 3): processes simd::W consecutive
+// grid points per shell in tiles of TILE points so shell metadata is loaded
+// once and stores are contiguous unit-stride vectors with zero false sharing.
 template <int DERIV, typename T = double> struct CollocationSimd {
-  static constexpr int NQ = DERIV == 0 ? 1 : DERIV == 1 ? 4 : 10;
+  static constexpr int NQ = DERIV == 0 ? 1 : DERIV == 1 ? 4 : DERIV == 2 ? 10 : 20;
   static constexpr int W = simd::W;
   static constexpr int TILE = 64;
   Basis::Device bs;
@@ -231,17 +231,18 @@ template <int DERIV, typename T = double> struct CollocationSimd {
 
   template <int L, bool PURE>
   void shell_values(int g0, int len, int col, const simd::vd *dd, simd::vd R, simd::vd dR,
-                    simd::vd ddR) const {
+                    simd::vd ddR, simd::vd dddR) const {
     using vd = simd::vd;
     constexpr int NC = ncart(L);
     vd c[NQ][NC];
     for (int k = 0; k < NC; ++k) {
       const auto pw = cart_powers(L, k);
       const int e[3] = {pw.x, pw.y, pw.z};
-      vd m[3][3];
+      vd m[3][4];
       for (int d = 0; d < 3; ++d) {
-        vd xn(1.0), xn1(0.0), xn2(0.0);
+        vd xn(1.0), xn1(0.0), xn2(0.0), xn3(0.0);
         for (int i = 0; i < e[d]; ++i) {
+          xn3 = xn2;
           xn2 = xn1;
           xn1 = xn;
           xn *= dd[d];
@@ -249,6 +250,7 @@ template <int DERIV, typename T = double> struct CollocationSimd {
         m[d][0] = xn;
         m[d][1] = double(e[d]) * xn1;
         m[d][2] = double(e[d] * (e[d] - 1)) * xn2;
+        m[d][3] = double(e[d] * (e[d] - 1) * (e[d] - 2)) * xn3;
       }
       const vd P = m[0][0] * m[1][0] * m[2][0];
       c[0][k] = P * R;
@@ -274,6 +276,43 @@ template <int DERIV, typename T = double> struct CollocationSimd {
             c[4 + h][k] = Pij * R + (Pd[i] * dd[j] + Pd[j] * dd[i]) * dR +
                           P * (dd[i] * dd[j] * ddR + (i == j ? dR : vd(0.0)));
           }
+          if constexpr (DERIV >= 3) {
+            constexpr int A3[10][3] = {{3, 0, 0}, {2, 1, 0}, {2, 0, 1}, {1, 2, 0}, {1, 1, 1},
+                                       {1, 0, 2}, {0, 3, 0}, {0, 2, 1}, {0, 1, 2}, {0, 0, 3}};
+            constexpr int binom[4][4] = {{1, 0, 0, 0}, {1, 1, 0, 0}, {1, 2, 1, 0}, {1, 3, 3, 1}};
+            auto radial = [&](int gx, int gy, int gz) -> vd {
+              int idx[3], n = 0;
+              for (int r = 0; r < gx; ++r)
+                idx[n++] = 0;
+              for (int r = 0; r < gy; ++r)
+                idx[n++] = 1;
+              for (int r = 0; r < gz; ++r)
+                idx[n++] = 2;
+              if (n == 0)
+                return R;
+              if (n == 1)
+                return dd[idx[0]] * dR;
+              if (n == 2)
+                return dd[idx[0]] * dd[idx[1]] * ddR + (idx[0] == idx[1] ? dR : vd(0.0));
+              return dd[idx[0]] * dd[idx[1]] * dd[idx[2]] * dddR +
+                     ((idx[0] == idx[1] ? dd[idx[2]] : vd(0.0)) +
+                      (idx[0] == idx[2] ? dd[idx[1]] : vd(0.0)) +
+                      (idx[1] == idx[2] ? dd[idx[0]] : vd(0.0))) *
+                         ddR;
+            };
+            for (int h = 0; h < 10; ++h) {
+              vd v(0.0);
+              for (int bx = 0; bx <= A3[h][0]; ++bx)
+                for (int by = 0; by <= A3[h][1]; ++by)
+                  for (int bz = 0; bz <= A3[h][2]; ++bz) {
+                    const double cb =
+                        double(binom[A3[h][0]][bx] * binom[A3[h][1]][by] * binom[A3[h][2]][bz]);
+                    v += (cb * m[0][bx] * m[1][by] * m[2][bz]) *
+                         radial(A3[h][0] - bx, A3[h][1] - by, A3[h][2] - bz);
+                  }
+              c[10 + h][k] = v;
+            }
+          }
         }
       }
     }
@@ -293,11 +332,11 @@ template <int DERIV, typename T = double> struct CollocationSimd {
 
   template <int L>
   void dispatch_pure(int g0, int len, int col, const simd::vd *dd, simd::vd R, simd::vd dR,
-                     simd::vd ddR) const {
+                     simd::vd ddR, simd::vd dddR) const {
     if (pure)
-      shell_values<L, true>(g0, len, col, dd, R, dR, ddR);
+      shell_values<L, true>(g0, len, col, dd, R, dR, ddR, dddR);
     else
-      shell_values<L, false>(g0, len, col, dd, R, dR, ddR);
+      shell_values<L, false>(g0, len, col, dd, R, dR, ddR, dddR);
   }
 
   void operator()(const int idx) const {
@@ -318,7 +357,7 @@ template <int DERIV, typename T = double> struct CollocationSimd {
         dd[2].set(j, pts[4 * size_t(g) + 2] - cz);
       }
       const vd r2 = dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2];
-      vd R(0.0), dR(0.0), ddR(0.0);
+      vd R(0.0), dR(0.0), ddR(0.0), dddR(0.0);
       bool any = false;
       for (int p = p0; p < p0 + np_s; ++p) {
         const double a = bs.exponent(p);
@@ -333,6 +372,8 @@ template <int DERIV, typename T = double> struct CollocationSimd {
           dR -= (2.0 * a) * t;
         if constexpr (DERIV >= 2)
           ddR += (4.0 * a * a) * t;
+        if constexpr (DERIV >= 3)
+          dddR -= (8.0 * a * a * a) * t;
       }
       if (!any) {
         const size_t base = g0 + size_t(ld) * col;
@@ -346,19 +387,19 @@ template <int DERIV, typename T = double> struct CollocationSimd {
       }
       switch (l) {
       case 0:
-        dispatch_pure<0>(g0, len, col, dd, R, dR, ddR);
+        dispatch_pure<0>(g0, len, col, dd, R, dR, ddR, dddR);
         break;
       case 1:
-        dispatch_pure<1>(g0, len, col, dd, R, dR, ddR);
+        dispatch_pure<1>(g0, len, col, dd, R, dR, ddR, dddR);
         break;
       case 2:
-        dispatch_pure<2>(g0, len, col, dd, R, dR, ddR);
+        dispatch_pure<2>(g0, len, col, dd, R, dR, ddR, dddR);
         break;
       case 3:
-        dispatch_pure<3>(g0, len, col, dd, R, dR, ddR);
+        dispatch_pure<3>(g0, len, col, dd, R, dR, ddR, dddR);
         break;
       case 4:
-        dispatch_pure<4>(g0, len, col, dd, R, dR, ddR);
+        dispatch_pure<4>(g0, len, col, dd, R, dR, ddR, dddR);
         break;
       default:
         break;

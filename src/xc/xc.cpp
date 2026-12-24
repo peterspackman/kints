@@ -1459,6 +1459,108 @@ void XCPlan::set_response_orbitals(const Matrix &Co, XCOptions::Precision precis
   const Basis::Device bs = im.ao.device();
   const bool pure = im.ao.pure();
   Matrix C = im.r_Co;
+#if !KINT_DEVICE && defined(_OPENMP)
+  const int ng = pol ? 3 : 1;
+  const double lf = pol ? 1.0 : std::sqrt(2.0);
+  bool did_set_par = false;
+  if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+    const size_t mp = size_t(im.max_np), mf = size_t(im.max_nf);
+    const size_t ldx_m = size_t(nq) * mp;
+    const size_t need =
+        Workspace::bytes_for<double>(ldx_m * mf) +
+        Workspace::bytes_for<double>(mf * std::max(no, 1)) +
+        Workspace::bytes_for<double>(ldx_m * std::max(no, 1)) +
+        Workspace::bytes_for<double>((size_t(ns) * 7 + size_t(ng) * 2 + 1) * mp) + 4096;
+    const int mem_cap = int((size_t(2) << 30) / std::max<size_t>(1, need));
+    linalg::SingleThreadBlas st_blas;
+    if (st_blas.active && mem_cap >= 2) {
+      did_set_par = true;
+      const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+      std::vector<Workspace> tws;
+      tws.reserve(nt);
+      for (int t = 0; t < nt; ++t)
+        tws.emplace_back(need);
+      const int nchunks = int(im.chunks.size());
+      const double *ptsd = im.pts.data();
+      const int *shelld = im.shell.data(), *firstd = im.first.data(), *fmapd = im.fmap.data();
+      double *r_grad_d = im.r_grad.data(), *r_vs_d = im.r_vsigma.data(), *r_v2_d = im.r_v2.data();
+#pragma omp parallel num_threads(nt)
+      {
+        Workspace &ws = tws[omp_get_thread_num()];
+#pragma omp for schedule(dynamic, 2)
+        for (int ci = 0; ci < nchunks; ++ci) {
+          const auto &c = im.chunks[ci];
+          Workspace::Frame frame(ws);
+          const int np = c.np, nf = c.nf, ldx = nq * np;
+          auto X = ws.take<double>(size_t(ldx) * nf);
+          auto L = ws.take<double>(size_t(nf) * no);
+          auto Y = ws.take<double>(size_t(ldx) * std::max(no, 1));
+          auto rho = ws.take<double>(size_t(ns) * np), sigma = ws.take<double>(size_t(ng) * np),
+               tau = ws.take<double>(size_t(ns) * np), exc = ws.take<double>(np),
+               vrho = ws.take<double>(size_t(ns) * np),
+               vsigma = ws.take<double>(size_t(ng) * np),
+               vtau = ws.take<double>(size_t(ns) * np),
+               grad = ws.take<double>(3 * size_t(ns) * np);
+          const double *cp = ptsd + 4 * size_t(c.g0);
+          const int *fm = fmapd + c.f0;
+          double *ld = L.data();
+          for (int j = 0; j < no; ++j)
+            for (int i = 0; i < nf; ++i)
+              ld[i + size_t(nf) * j] = lf * C(fm[i], j);
+          if (gga) {
+            using K = detail::xc::CollocationSimd<1, double>;
+            const int ntiles = (np + K::TILE - 1) / K::TILE;
+            K k{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np), X.data()};
+            for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+              k(idx);
+          } else {
+            using K = detail::xc::CollocationSimd<0, double>;
+            const int ntiles = (np + K::TILE - 1) / K::TILE;
+            K k{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np), X.data()};
+            for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+              k(idx);
+          }
+          if (no > 0)
+            linalg::gemm(linalg::Op::N, linalg::Op::N, ldx, no, nf, 1.0, X.data(), ldx, L.data(),
+                         nf, 0.0, Y.data(), ldx, prec);
+          const detail::xc::DensityOut out{np, ns, rho.data(), sigma.data(), grad.data(),
+                                           tau.data()};
+          constexpr int B = detail::xc::DensityBlocked<0, double>::B;
+          const int nb = (np + B - 1) / B;
+          if (mgga) {
+            detail::xc::DensityFactoredBlocked<2, double> dk{Y.data(), ldx, na, no, out};
+            for (int b = 0; b < nb; ++b)
+              dk(b);
+          } else if (gga) {
+            detail::xc::DensityFactoredBlocked<1, double> dk{Y.data(), ldx, na, no, out};
+            for (int b = 0; b < nb; ++b)
+              dk(b);
+          } else {
+            detail::xc::DensityFactoredBlocked<0, double> dk{Y.data(), ldx, na, no, out};
+            for (int b = 0; b < nb; ++b)
+              dk(b);
+          }
+          evaluate_terms(terms, pol, im.func.family(), np, rho.data(), sigma.data(), tau.data(),
+                         exc.data(), vrho.data(), vsigma.data(), vtau.data());
+          im.func.kernel(np, pol, rho.data(), sigma.data(), tau.data(),
+                         r_v2_d + size_t(nh) * c.g0);
+          if (gga) {
+            const double *gd = grad.data(), *vs = vsigma.data();
+            double *rg = r_grad_d + 3 * size_t(ns) * c.g0, *rv = r_vs_d + size_t(ng) * c.g0;
+            for (int g = 0; g < np; ++g) {
+              for (int s = 0; s < ns; ++s)
+                for (int d = 0; d < 3; ++d)
+                  rg[3 * (ns * g + s) + d] = gd[size_t(3 * s + d) * np + g];
+              for (int c2 = 0; c2 < ng; ++c2)
+                rv[ng * g + c2] = vs[size_t(ng) * g + c2];
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!did_set_par)
+#endif
   for (const auto &c : im.chunks) {
     Workspace::Frame frame(im.rws);
     const int np = c.np, nf = c.nf, ldx = nq * np;
@@ -1605,6 +1707,200 @@ void response_impl(const Impl &im, const Matrix &Cx, Matrix &G) {
                                  Kokkos::Rank<2, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
         {0, 0}, {a, b});
   };
+#if !KINT_DEVICE && defined(_OPENMP)
+  if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+    const int nbf = im.ao.nbf();
+    const size_t mp = size_t(im.max_np), mf = size_t(im.max_nf);
+    const size_t ldx_m = size_t(nq) * mp, ldf_m = size_t(nqf) * mp;
+    const size_t base_b = Workspace::bytes_for<T>(ldx_m * mf) +
+                          Workspace::bytes_for<T>(mf * no) +
+                          Workspace::bytes_for<T>(ldx_m * no);
+    const size_t per_k_m =
+        Workspace::bytes_for<T>(mf * no) + Workspace::bytes_for<T>(ldx_m * no) +
+        (Workspace::bytes_for<T>(ldf_m * mf) + Workspace::bytes_for<T>(mp * NC) +
+         Workspace::bytes_for<T>(mf * mf) * (fp32 ? 2 : 1) +
+         Workspace::bytes_for<double>(mf * mf)) *
+            nsb +
+        Workspace::bytes_for<T>(size_t(no) * mf);
+    const size_t g_bytes = size_t(nbf) * size_t(no) * size_t(nd) * sizeof(double);
+    const size_t target_ws = base_b + per_k_m * std::min(nd, 16) + 8 * 4096;
+    const size_t ws_cap = std::min(target_ws, std::max(base_b + per_k_m + 8 * 4096, size_t(128) << 20));
+    const int mem_cap = int((size_t(2) << 30) / std::max<size_t>(1, ws_cap + g_bytes));
+    linalg::SingleThreadBlas st_blas;
+    if (st_blas.active && mem_cap >= 2) {
+      const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+      std::vector<Workspace> tws;
+      tws.reserve(nt);
+      for (int t = 0; t < nt; ++t)
+        tws.emplace_back(ws_cap);
+      const size_t g_len = size_t(nbf) * size_t(no) * size_t(nd);
+      std::vector<std::vector<double>> tg(nt, std::vector<double>(g_len, 0.0));
+      const int nchunks = int(im.chunks.size());
+      const double *ptsd = im.pts.data();
+      const int *shelld = im.shell.data(), *firstd = im.first.data(), *fmapd = im.fmap.data();
+      const double *r_grad_d = im.r_grad.data(), *r_vs_d = im.r_vsigma.data(),
+                   *r_v2_d = im.r_v2.data();
+#pragma omp parallel num_threads(nt)
+      {
+        const int tid = omp_get_thread_num();
+        Workspace &ws = tws[tid];
+        double *gacc = tg[tid].data();
+#pragma omp for schedule(dynamic, 2)
+        for (int ci = 0; ci < nchunks; ++ci) {
+          const auto &c = im.chunks[ci];
+          Workspace::Frame frame(ws);
+          const int np = c.np, nf = c.nf, ldx = nq * np, ldf = nqf * np;
+          const double *cp = ptsd + 4 * size_t(c.g0);
+          const int *fm = fmapd + c.f0;
+          auto X = ws.template take<T>(size_t(ldx) * nf);
+          auto Col = ws.template take<T>(size_t(nf) * no);
+          auto Yo = ws.template take<T>(size_t(ldx) * no);
+          const size_t per_k =
+              Workspace::bytes_for<T>(size_t(nf) * no) +
+              Workspace::bytes_for<T>(size_t(ldx) * no) +
+              (Workspace::bytes_for<T>(size_t(ldf) * nf) +
+               Workspace::bytes_for<T>(size_t(np) * NC) +
+               Workspace::bytes_for<T>(size_t(nf) * nf) * (fp32 ? 2 : 1) +
+               Workspace::bytes_for<double>(size_t(nf) * nf)) *
+                  nsb +
+              Workspace::bytes_for<T>(size_t(no) * nf);
+          const size_t avail = ws.available() > 8 * 4096 ? ws.available() - 8 * 4096 : 0;
+          const int nkmax = std::max(1, int(std::min<size_t>(nd, avail / std::max<size_t>(1, per_k))));
+          {
+            T *col = Col.data();
+            for (int j = 0; j < no; ++j)
+              for (int i = 0; i < nf; ++i)
+                col[i + size_t(nf) * j] = T(C(fm[i], j));
+          }
+          if (gga) {
+            using K_t = detail::xc::CollocationSimd<1, T>;
+            const int ntiles = (np + K_t::TILE - 1) / K_t::TILE;
+            K_t kc{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np),
+                   X.data()};
+            for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+              kc(idx);
+          } else {
+            using K_t = detail::xc::CollocationSimd<0, T>;
+            const int ntiles = (np + K_t::TILE - 1) / K_t::TILE;
+            K_t kc{bs, pure, cp, shelld + c.sh0, firstd + c.sh0, np, ntiles, ldx, size_t(np),
+                   X.data()};
+            for (int idx = 0; idx < c.nsh * ntiles; ++idx)
+              kc(idx);
+          }
+          gemm(linalg::Op::N, linalg::Op::N, ldx, no, nf, X.data(), ldx, Col.data(), nf, Yo.data(),
+               ldx);
+          for (int k0 = 0; k0 < nd; k0 += nkmax) {
+            Workspace::Frame group(ws);
+            const int nk = std::min(nkmax, nd - k0);
+            auto Cxl = ws.template take<T>(size_t(nf) * no * nk);
+            auto Yx = ws.template take<T>(size_t(ldx) * no * nk);
+            const int nb = nsb * nk;
+            auto W = ws.template take<T>(size_t(ldf) * nf * nb);
+            auto coef = ws.template take<T>(size_t(np) * NC * nb);
+            auto Vl = ws.template take<double>(size_t(nf) * nf * nb);
+            auto Vt = ws.template take<T>(size_t(nf) * nf * nb);
+            auto Gt = ws.template take<T>(size_t(no) * nf * nk);
+            {
+              T *cxl = Cxl.data();
+              const int col0 = k0 * no;
+              for (int j = 0; j < no * nk; ++j)
+                for (int i = 0; i < nf; ++i)
+                  cxl[i + size_t(nf) * j] = T(Cx(fm[i], col0 + j));
+            }
+            gemm(linalg::Op::N, linalg::Op::N, ldx, no * nk, nf, X.data(), ldx, Cxl.data(), nf,
+                 Yx.data(), ldx);
+            auto run = [&](auto kk) {
+              constexpr int KK = decltype(kk)::value;
+              if (pol) {
+                detail::xc::ResponseCoefficientsPol<KK, T> rc{
+                    cp, Yo.data(), Yx.data(), ldx, np, no, na, nk,
+                    r_grad_d + 6 * size_t(c.g0), r_vs_d + 3 * size_t(c.g0),
+                    r_v2_d + size_t(nh) * c.g0, coef.data()};
+                for (int k = 0; k < nk; ++k)
+                  for (int g = 0; g < np; ++g)
+                    rc(g, k);
+              } else {
+                detail::xc::ResponseCoefficients<KK, T> rc{
+                    cp, Yo.data(), Yx.data(), ldx, np, no, r_grad_d + 3 * size_t(c.g0),
+                    r_vs_d + c.g0, r_v2_d + size_t(nh) * c.g0, coef.data()};
+                for (int k = 0; k < nk; ++k)
+                  for (int g = 0; g < np; ++g)
+                    rc(g, k);
+              }
+              detail::xc::PotentialCols<KK, T, T> pw{X.data(), coef.data(), ldx, np, nf, nb, ldf,
+                                                     W.data()};
+              for (int f = 0; f < nf; ++f)
+                pw(f);
+            };
+            if (mgga)
+              run(std::integral_constant<int, 2>{});
+            else if (gga)
+              run(std::integral_constant<int, 1>{});
+            else
+              run(std::integral_constant<int, 0>{});
+            double *vl = Vl.data();
+            if constexpr (fp32) {
+              auto Vf = ws.template take<float>(size_t(nf) * nf * nb);
+              const float *vf = Vf.data();
+              const size_t nv = size_t(nf) * nf * nb;
+              for (int p0 = 0; p0 < ldf; p0 += kb) {
+                const int kn = std::min(kb, ldf - p0);
+                linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * nb, kn, 1.0f, X.data() + p0,
+                             ldx, W.data() + p0, ldf, 0.0f, Vf.data(), nf);
+                if (p0 == 0)
+                  for (size_t i = 0; i < nv; ++i)
+                    vl[i] = double(vf[i]);
+                else
+                  for (size_t i = 0; i < nv; ++i)
+                    vl[i] += double(vf[i]);
+              }
+            } else {
+              linalg::gemm(linalg::Op::T, linalg::Op::N, nf, nf * nb, ldf, 1.0, X.data(), ldx,
+                           W.data(), ldf, 0.0, Vl.data(), nf, prec);
+            }
+            {
+              T *vt = Vt.data();
+              for (int k = 0; k < nb; ++k) {
+                const size_t b = size_t(nf) * nf * k;
+                for (int j = 0; j < nf; ++j)
+                  for (int i = 0; i < nf; ++i)
+                    vt[b + i + size_t(nf) * j] =
+                        T(vl[b + i + size_t(nf) * j] + vl[b + j + size_t(nf) * i]);
+              }
+            }
+            for (int s = 0; s < nsb; ++s) {
+              const int o0 = s == 0 ? 0 : na, os = pol ? (s == 0 ? na : no - na) : no;
+              if (os == 0)
+                continue;
+              T *gt = Gt.data() + size_t(o0) * nf * nk;
+              gemm(linalg::Op::T, linalg::Op::N, os, nf * nk, nf, Col.data() + size_t(nf) * o0, nf,
+                   Vt.data() + size_t(nf) * nf * nk * s, nf, gt, os);
+              const int c0 = k0 * no + o0;
+              for (int k = 0; k < nk; ++k) {
+                for (int i = 0; i < nf; ++i) {
+                  const int fi = fm[i];
+                  const T *src = gt + size_t(os) * (i + size_t(nf) * k);
+                  for (int o = 0; o < os; ++o)
+                    gacc[fi + size_t(nbf) * (c0 + no * k + o)] += double(src[o]);
+                }
+              }
+            }
+          }
+        }
+      }
+      const int ncols = no * nd;
+      Kokkos::parallel_for("kint::xc::response_reduce", Range<>(0, ncols), [&](const int j) {
+        const size_t col = size_t(nbf) * j;
+        for (int tid = 0; tid < nt; ++tid) {
+          const double *src = tg[tid].data() + col;
+          for (int i = 0; i < nbf; ++i)
+            G(i, j) += src[i];
+        }
+      });
+      return;
+    }
+  }
+#endif
   for (const auto &c : im.chunks) {
     Workspace::Frame frame(im.rws);
     const int np = c.np, nf = c.nf, ldx = nq * np, ldf = nqf * np;
@@ -1685,7 +1981,7 @@ void response_impl(const Impl &im, const Matrix &Cx, Matrix &G) {
       // V1 = X^T W (+ transpose below)
       double *vl = Vl.data();
       if constexpr (fp32) {
-        auto Vf = im.rws.template take<float>(size_t(nf) * nf * nk);
+        auto Vf = im.rws.template take<float>(size_t(nf) * nf * nb);
         const float *vf = Vf.data();
         const size_t nv = size_t(nf) * nf * nb;
         for (int p0 = 0; p0 < ldf; p0 += kb) {

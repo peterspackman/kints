@@ -287,6 +287,43 @@ template <bool POL, Family FAM> struct KernelKernel {
 template <bool POL, Family FAM>
 void evaluate_kernel(const Terms &t, int n, const double *rho, const double *sigma,
                      const double *tau, double *v2) {
+#if !KINT_DEVICE && defined(_OPENMP)
+  if (omp_in_parallel()) {
+    if constexpr (FAM == Family::MGGA) {
+      Terms tm{}, tg{};
+      for (int k = 0; k < t.n; ++k) {
+        Terms &dst = family(t.id[k]) == Family::MGGA ? tm : tg;
+        dst.id[dst.n] = t.id[k];
+        dst.f[dst.n] = t.f[k];
+        dst.omega[dst.n] = t.omega[k];
+        ++dst.n;
+      }
+      KernelKernel<POL, FAM> km{tm, rho, sigma, tau, v2};
+      for (int i = 0; i < n; ++i)
+        km(i);
+      if (tg.n > 0) {
+        constexpr int MG = kernel_inputs(POL, Family::GGA);
+        constexpr int MM = kernel_inputs(POL, Family::MGGA);
+        constexpr int NHG = kernel_size(POL, Family::GGA);
+        constexpr int NHM = kernel_size(POL, Family::MGGA);
+        std::vector<double> v2g(size_t(NHG) * n);
+        evaluate_kernel<POL, Family::GGA>(tg, n, rho, sigma, nullptr, v2g.data());
+        for (int i = 0; i < n; ++i) {
+          const double *src = v2g.data() + size_t(NHG) * i;
+          double *dst = v2 + size_t(NHM) * i;
+          for (int a = 0, q = 0; a < MG; ++a)
+            for (int b = a; b < MG; ++b, ++q)
+              dst[a * MM - a * (a - 1) / 2 + (b - a)] += src[q];
+        }
+      }
+    } else {
+      KernelKernel<POL, FAM> kk{t, rho, sigma, tau, v2};
+      for (int i = 0; i < n; ++i)
+        kk(i);
+    }
+    return;
+  }
+#endif
   if constexpr (FAM == Family::MGGA) {
     Terms tm{}, tg{};
     for (int k = 0; k < t.n; ++k) {
