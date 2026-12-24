@@ -290,6 +290,68 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
                                             int g, const T *C, const T *Cl, const T (*Fa)[NFA],
                                             T (*Ga)[NFA]) const {
     if constexpr (!RYS) {
+      const bool off = fa != fb;
+      const size_t gf = size_t(g) * fp;
+      if constexpr (ND == 2) {
+        T Fb[2][NFB], Gb[2][NFB], Gold[2][NFB];
+#pragma unroll
+        for (int d = 0; d < 2; ++d)
+#pragma unroll
+          for (int j = 0; j < NFB; ++j) {
+            Fb[d][j] = Fp[d * fstride + gf + ldf * size_t(fb + j)];
+            Gold[d][j] = off ? G[d * gstride + g + ld * size_t(fb + j)] : T(0);
+            Gb[d][j] = T(0);
+          }
+        T acc[NCA * NCB] = {};
+        for (int k = k0; k < k1; ++k) {
+          PrimPair<T> q;
+          T PC[3];
+          load_prim(k, C, Cl, q, PC);
+          potential_block<A, LA, LB, T>(boys_table, rys_table, q, PC, acc);
+        }
+        T tmp[NCA][NFB];
+#pragma unroll
+        for (int ia = 0; ia < NCA; ++ia) {
+          if constexpr (PURE) {
+            generated::SphTransform<LB>::apply(
+                [&](int k) { return acc[ia * NCB + k]; }, [&](int j, T v) { tmp[ia][j] = v; });
+          } else {
+#pragma unroll
+            for (int k = 0; k < NCB; ++k)
+              tmp[ia][k] = acc[ia * NCB + k];
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < NFB; ++j) {
+          if constexpr (PURE) {
+            generated::SphTransform<LA>::apply(
+                [&](int k) { return tmp[k][j]; },
+                [&](int i, T v) {
+                  Ga[0][i] += v * Fb[0][j];
+                  Gb[0][j] += v * Fa[0][i];
+                  Ga[1][i] += v * Fb[1][j];
+                  Gb[1][j] += v * Fa[1][i];
+                });
+          } else {
+#pragma unroll
+            for (int i = 0; i < NCA; ++i) {
+              const T v = tmp[i][j];
+              Ga[0][i] += v * Fb[0][j];
+              Gb[0][j] += v * Fa[0][i];
+              Ga[1][i] += v * Fb[1][j];
+              Gb[1][j] += v * Fa[1][i];
+            }
+          }
+        }
+        if (off) {
+#pragma unroll
+          for (int d = 0; d < 2; ++d)
+#pragma unroll
+            for (int j = 0; j < NFB; ++j)
+              G[d * gstride + g + ld * size_t(fb + j)] = Gold[d][j] + Gb[d][j];
+        }
+        return;
+      }
       T acc[NCA * NCB] = {};
       for (int k = k0; k < k1; ++k) {
         PrimPair<T> q;
@@ -306,8 +368,6 @@ template <int LA, int LB, typename T, bool PURE, PotAlgo A, int ND = 1> struct C
       for (int j = 0; j < NFB; ++j)
         to_shell_functions<LA>(
             PURE, [&](int k) { return tmp[k][j]; }, [&](int i, T v) { blk[i][j] = v; });
-      const bool off = fa != fb;
-      const size_t gf = size_t(g) * fp;
 #pragma unroll
       for (int d = 0; d < ND; ++d) {
         T Fb[NFB];

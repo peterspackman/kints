@@ -52,31 +52,32 @@ struct CollocationGradKernel {
   int g0, ld;
   size_t blk;
   double *X, *Xd;
+  bool weighted{true};
 
   template <int L> KINT_FN void shell(int g, int s, const double *dd, double R, double dR) const {
     constexpr int NC = ncart(L);
+    double p[3][L + 1];
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+      p[d][0] = 1.0;
+#pragma unroll
+      for (int i = 1; i <= L; ++i)
+        p[d][i] = p[d][i - 1] * dd[d];
+    }
     double c[4][NC];
+#pragma unroll
     for (int k = 0; k < NC; ++k) {
       const auto pw = cart_powers(L, k);
-      const int e[3] = {pw.x, pw.y, pw.z};
-      double mono = 1, m[3][2]; // per axis: x^n and n x^(n-1)
-      for (int d = 0; d < 3; ++d) {
-        double xn = 1, xn1 = 0;
-        for (int i = 0; i < e[d]; ++i) {
-          xn1 = xn;
-          xn *= dd[d];
-        }
-        m[d][0] = xn;
-        m[d][1] = e[d] * xn1;
-        mono *= xn;
-      }
+      const double px = p[0][pw.x], py = p[1][pw.y], pz = p[2][pw.z];
+      const double mono = px * py * pz;
       c[0][k] = mono * R;
-      for (int d = 0; d < 3; ++d) {
-        const int e1 = (d + 1) % 3, e2 = (d + 2) % 3;
-        c[1 + d][k] = m[d][1] * m[e1][0] * m[e2][0] * R + mono * dd[d] * dR;
-      }
+      const double mdR = mono * dR;
+      c[1][k] = (pw.x > 0 ? double(pw.x) * p[0][pw.x - 1] * py * pz * R : 0.0) + mdR * dd[0];
+      c[2][k] = (pw.y > 0 ? double(pw.y) * px * p[1][pw.y - 1] * pz * R : 0.0) + mdR * dd[1];
+      c[3][k] = (pw.z > 0 ? double(pw.z) * px * py * p[2][pw.z - 1] * R : 0.0) + mdR * dd[2];
     }
     const size_t base = g + size_t(ld) * bs.first_bf(s);
+#pragma unroll
     for (int q = 0; q < 4; ++q) {
       double *o = (q == 0 ? X : Xd + (q - 1) * blk) + base;
       to_shell_functions<L>(
@@ -86,7 +87,6 @@ struct CollocationGradKernel {
 
   KINT_FN void operator()(const int g, const int s) const {
     const int gp = g0 + g;
-    const double sw = Kokkos::sqrt(Kokkos::fabs(pts(gp, 3)));
     const double dd[3] = {pts(gp, 0) - bs.center(s, 0), pts(gp, 1) - bs.center(s, 1),
                           pts(gp, 2) - bs.center(s, 2)};
     const double r2 = dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2];
@@ -100,9 +100,25 @@ struct CollocationGradKernel {
         dR -= 2.0 * bs.exponent(p) * t;
       }
     }
-    R *= sw;
-    dR *= sw;
-    switch (bs.l(s)) {
+    const int l = bs.l(s);
+    if (R == 0.0 && dR == 0.0) {
+      const int nf = nbf_shell(l, pure);
+      const size_t base = g + size_t(ld) * bs.first_bf(s);
+      for (int f = 0; f < nf; ++f) {
+        const size_t o = base + size_t(ld) * f;
+        X[o] = 0.0;
+        Xd[o] = 0.0;
+        Xd[blk + o] = 0.0;
+        Xd[2 * blk + o] = 0.0;
+      }
+      return;
+    }
+    if (weighted) {
+      const double sw = Kokkos::sqrt(Kokkos::fabs(pts(gp, 3)));
+      R *= sw;
+      dR *= sw;
+    }
+    switch (l) {
     case 0:
       shell<0>(g, s, dd, R, dR);
       break;

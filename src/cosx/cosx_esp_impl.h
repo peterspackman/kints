@@ -68,7 +68,15 @@ void run_cosx_esp_nd(const CosxEspLaunch &a, int ngroup) {
                              a.nb * k.nseg * ngroup, team)
                              .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())),
                          k);
-  } else if constexpr (LA == 1 && LB == 1 && ND == 1 && std::is_same_v<T, float>) {
+  } else if constexpr (LA == 0 && LB == 0 && ND == 2 && std::is_same_v<T, float>) {
+    const int team = Kokkos::min(128, (a.max_batch + 31) / 32 * 32);
+    Kokkos::parallel_for("kint::cosx::esp",
+                         Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<256, 4>>(
+                             a.nb * k.nseg * ngroup, team)
+                             .set_scratch_size(0, Kokkos::PerTeam(K::scratch_bytes())),
+                         k);
+  } else if constexpr (((LA == 1 && LB <= 1) || (LA == 2 && LB == 0)) &&
+                       (ND == 1 || ND == 2) && std::is_same_v<T, float>) {
     const int team = Kokkos::min(128, (a.max_batch + 31) / 32 * 32);
     Kokkos::parallel_for("kint::cosx::esp",
                          Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<256, 3>>(
@@ -101,6 +109,10 @@ void run_cosx_esp_nd(const CosxEspLaunch &a, int ngroup) {
 template <int LA, int LB, typename T, bool PURE, PotAlgo ALGO>
 void run_cosx_esp_algo(const CosxEspLaunch &a) {
   if constexpr (ALGO != PotAlgo::Rys && COSX_ND > 1) {
+    if (a.nd == 2) {
+      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 2>(a, 1);
+      return;
+    }
     const int ng = a.nd / COSX_ND, rest = a.nd - ng * COSX_ND;
     if (ng > 0)
       run_cosx_esp_nd<LA, LB, T, PURE, ALGO, COSX_ND>(a, ng);
@@ -108,7 +120,10 @@ void run_cosx_esp_algo(const CosxEspLaunch &a) {
       CosxEspLaunch b = a;
       b.F = static_cast<const T *>(a.F) + size_t(ng) * COSX_ND * a.fstride;
       b.G = static_cast<T *>(a.G) + size_t(ng) * COSX_ND * a.gstride;
-      run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(b, rest);
+      if (rest == 2)
+        run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 2>(b, 1);
+      else
+        run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(b, rest);
     }
   } else {
     run_cosx_esp_nd<LA, LB, T, PURE, ALGO, 1>(a, a.nd);
