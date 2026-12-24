@@ -144,6 +144,42 @@ public:
   // <a| U |b> summed over the ECP centres
   void ecp(const std::vector<EcpCentre> &centres, double *U) const;
 
+  // Uncontracted 1e nabla matrices <nabla_d a | O | b> (nbf x nbf x 3, column-major).
+  void overlap_nabla(double *out) const;
+  void kinetic_nabla(double *out) const;
+  void nuclear_nabla(const std::vector<std::array<double, 4>> &charges, double *out) const;
+  // Multipole ket derivatives <a | (r - O)^c | nabla_d b>:
+  // order = 1 -> nbf x nbf x 9 (3 dipole x 3 deriv), order = 2 -> nbf x nbf x 18 (6 quad x 3 deriv).
+  void multipole_nabla(int order, const std::array<double, 3> &origin, double *out) const;
+
+  // Skeleton 1e Hessian (3*natom x 3*natom, column-major). If include_st is false,
+  // Q may be null and only -sum_k q_k <a|1/|r-R_k||b> is differentiated.
+  void one_electron_hessian(const double *P, const double *Q,
+                            const std::vector<std::array<double, 4>> &charges,
+                            const std::vector<int> &shell_atom, const std::vector<int> &charge_atom,
+                            int natom, double *H, bool include_st = true) const;
+
+  // Batched point-charge potential V(k, d) = sum_ab D_d(a, b) <a| 1/|r - s_k| |b> (npts x nd).
+  void point_charge_potentials(const std::vector<const double *> &D,
+                               const std::vector<std::array<double, 3>> &points, double *V) const;
+  // Batched point-charge matrices out(a, b, v) = sum_k Q(k, v) <a| 1/|r - s_k| |b> (nbf x nbf x nv).
+  // Q is npts x nv column-major.
+  void point_charge_matrices(const double *Q, int nv,
+                             const std::vector<std::array<double, 3>> &points, double *out) const;
+  // Two-centre Coulomb matrix (P|Q) for an arbitrary basis (up to l = 6), nbf x nbf column-major.
+  static void coulomb_2c(const std::vector<Shell> &basis, bool pure, double *M, double omega = 0.0);
+  // G(3*A + x, k) = d/dR_{A,x} sum_ab D(a, b) <a| 1/|r - s_k| |b> (3*natom x npts).
+  void point_charge_potential_derivatives(const double *D,
+                                          const std::vector<std::array<double, 3>> &points,
+                                          const std::vector<int> &shell_atom,
+                                          const std::vector<int> &owner, int natom,
+                                          double *G) const;
+  // out(a, b, 3*A + x) = d/dR_{A,x} sum_k w_k <a| 1/|r - s_k| |b> (nbf x nbf x 3*natom).
+  void point_charge_derivative_matrices(const std::vector<std::array<double, 4>> &charges,
+                                        const std::vector<int> &shell_atom,
+                                        const std::vector<int> &owner, int natom,
+                                        double *out) const;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> m_impl;

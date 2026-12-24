@@ -36,6 +36,41 @@ public:
   Matrix one_electron_gradient(const Matrix &W, const Matrix &P,
                                const std::vector<PointCharge> &charges) const;
 
+  // Uncontracted 1e nabla matrices <nabla_d a | O | b> as [nbf, nbf, 3]
+  // (matching libcint int1e_ipovlp / int1e_ipkin / int1e_ipnuc).
+  Tensor3 overlap_nabla() const;
+  Tensor3 kinetic_nabla() const;
+  Tensor3 nuclear_nabla(const std::vector<PointCharge> &charges) const;
+
+  // Multipole ket derivatives <a | (r - O)^c | nabla_d b> as [nbf, nbf, ncomp*3]:
+  // order = 1 (dipole: x,y,z -> 9 slices), order = 2 (quadrupole: xx,xy,xz,yy,yz,zz -> 18 slices).
+  Tensor3 multipole_nabla(int order, const std::array<double, 3> &origin) const;
+
+  // Skeleton 1e / point-charge Hessian [3*natom, 3*natom] for
+  //   E = sum_ab P_ab (include_st*T_ab - sum_k q_k <a|1/|r-R_k||b>) - include_st*sum_ab Q_ab S_ab
+  // with shell_atom[nshell] and charge_atom[ncharges] (-1 if fixed in space).
+  Matrix one_electron_hessian(const Matrix &P, const Matrix &Q,
+                              const std::vector<PointCharge> &charges,
+                              const std::vector<int> &shell_atom,
+                              const std::vector<int> &charge_atom, int natom,
+                              bool include_st = true) const;
+
+  // Batched point-charge potential V(k, d) = sum_ab D_d(a, b) <a| 1/|r - s_k| |b>, [npts, nd].
+  Matrix point_charge_potentials(const std::vector<Matrix> &D,
+                                 const std::vector<std::array<double, 3>> &points) const;
+  // Batched point-charge matrices out(a, b, v) = sum_k Q(k, v) <a| 1/|r - s_k| |b>, [nbf, nbf, nv].
+  Tensor3 point_charge_matrices(const Matrix &Q,
+                                const std::vector<std::array<double, 3>> &points) const;
+  // Nuclear derivatives G(3*A + x, k) = d/dR_{A,x} sum_ab D(a, b) <a| 1/|r - s_k| |b>, [3*natom, npts].
+  Matrix point_charge_potential_derivatives(const Matrix &D,
+                                            const std::vector<std::array<double, 3>> &points,
+                                            const std::vector<int> &shell_atom,
+                                            const std::vector<int> &owner, int natom) const;
+  // Derivative matrices out(a, b, 3*A + x) = d/dR_{A,x} sum_k w_k <a| 1/|r - s_k| |b>, [nbf, nbf, 3*natom].
+  Tensor3 point_charge_derivative_matrices(const std::vector<PointCharge> &charges,
+                                           const std::vector<int> &shell_atom,
+                                           const std::vector<int> &owner, int natom) const;
+
   // The two- and three-centre integrals and their gradients take omega > 0
   // for the long-range operator erf(omega r12) / r12 in place of 1 / r12.
 

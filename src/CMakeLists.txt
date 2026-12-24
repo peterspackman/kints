@@ -15,6 +15,7 @@
 set(KINT_SOURCES
   core/basis.cpp core/boys.cpp core/rys.cpp core/grad_reduce.cpp
   integrals/plan.cpp integrals/potential.cpp integrals/one_electron_grad.cpp
+  integrals/one_electron_deriv.cpp
   ecp/ecp.cpp
   eri/eri.cpp
   df/df.cpp df/srij.cpp
