@@ -223,9 +223,11 @@ template <typename Real> struct BeckeGradKernel {
     if (ds == Real(0))
       return Real(0);
     Real excl;
-    if (s > Real(1e-30))
-      excl = Z[C] / s;
-    else {
+    if (C == A) {
+      if (s > Real(1e-30))
+        return ev * (Zo / Zs) * (ds / s);
+      if (Z[A] <= Real(0))
+        return Real(0);
       excl = Real(1);
       for (int E = 0; E < natom; ++E)
         if (E != D && E != C) {
@@ -233,9 +235,18 @@ template <typename Real> struct BeckeGradKernel {
           cell(dist, C, E, se, dse);
           excl *= se;
         }
+      return ev * (Zo / Zs) * (excl / Z[A]) * ds;
     }
-    const Real f = C == A ? Zo / (Z[A] * Zs) : Real(-1) / Zs;
-    return ev * f * excl * ds;
+    if (s > Real(1e-30))
+      return -ev * (Z[C] / Zs) * (ds / s);
+    excl = Real(1);
+    for (int E = 0; E < natom; ++E)
+      if (E != D && E != C) {
+        Real se, dse;
+        cell(dist, C, E, se, dse);
+        excl *= se;
+      }
+    return -ev * (excl / Zs) * ds;
   }
 
   KINT_FN void operator()(const Team &team) const {
