@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <kint/core/spherical.h>
 #include <kint/cosx.h>
 #include <random>
 
@@ -604,4 +605,125 @@ TEST_CASE("fp32 COSX K has no systematic scale error", "[cosx]") {
   const double eps = dk / kk;
   std::printf("pure=%d fp32 K = (1 %+.2e) fp64 K\n", pure, eps);
   CHECK(std::abs(eps) < 2.5e-8);
+}
+
+TEST_CASE("COSX overlap derivatives against finite differences", "[cosx]") {
+  const bool pure = GENERATE(true, false);
+  const auto sh = shells();
+  const int natom = int(mol.size());
+  std::vector<Shell> v;
+  std::vector<int> sh_atom;
+  for (auto &[a, s] : sh) {
+    v.push_back(s);
+    sh_atom.push_back(a);
+  }
+  const Basis ao(v, pure);
+  const int n = ao.nbf(), nc = 3;
+  std::mt19937 rng(23);
+  std::normal_distribution<double> gdist(0.0, 0.4);
+  Matrix Y("Y", n, nc);
+  auto Yh = Kokkos::create_mirror_view(Y);
+  for (int j = 0; j < nc; ++j)
+    for (int i = 0; i < n; ++i)
+      Yh(i, j) = gdist(rng);
+  Kokkos::deep_copy(Y, Yh);
+
+  GridOptions gopt;
+  gopt.partition_cutoff = 0.0;
+  COSXOptions o;
+  o.overlap_fit = false;
+  const COSXPlan plan(ao, MolecularGrid::cosx(mol, 1, gopt), o);
+  const auto dSY = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{},
+                                                       plan.overlap_derivatives(Y, sh_atom));
+
+  // Numerical overlap times Y at arbitrary geometry
+  auto snum_Y = [&](const std::vector<Atom> &atoms) {
+    std::vector<Shell> s;
+    for (auto &[a, x] : sh) {
+      s.push_back(x);
+      s.back().center = atoms[a].r;
+    }
+    const Basis b(s, pure);
+    const auto &bd = b.device();
+    auto coef_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, bd.coefficient);
+    auto exp_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, bd.exponent);
+    auto fp_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, bd.first_prim);
+    auto np_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, bd.nprim);
+    const auto grid = MolecularGrid::cosx(atoms, 1, gopt);
+    auto pts = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, grid.device().points);
+    const int npts = grid.npoints();
+    std::vector<double> SY(size_t(n) * nc, 0.0), phi(n);
+    for (int g = 0; g < npts; ++g) {
+      const double x = pts(g, 0), y = pts(g, 1), z = pts(g, 2), w = pts(g, 3);
+      for (int is = 0; is < b.nshells(); ++is) {
+        const auto &sc = s[is];
+        const double dx = x - sc.center[0], dy = y - sc.center[1], dz = z - sc.center[2];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        double rad = 0.0;
+        for (int p = fp_h(is); p < fp_h(is) + np_h(is); ++p)
+          rad += coef_h(p) * std::exp(-exp_h(p) * r2);
+        const int f0 = b.first_bf()[is], L = sc.l;
+        double cart[15];
+        const int nca = ncart(L);
+        for (int k = 0; k < nca; ++k) {
+          const auto pw = cart_powers(L, k);
+          double val = rad;
+          for (int q = 0; q < pw.x; ++q)
+            val *= dx;
+          for (int q = 0; q < pw.y; ++q)
+            val *= dy;
+          for (int q = 0; q < pw.z; ++q)
+            val *= dz;
+          cart[k] = val;
+        }
+        auto store = [&](auto Ld) {
+          to_shell_functions<decltype(Ld)::value>(
+              pure, [&](int k) { return cart[k]; }, [&](int m, double val) { phi[f0 + m] = val; });
+        };
+        if (L == 0)
+          store(std::integral_constant<int, 0>{});
+        else if (L == 1)
+          store(std::integral_constant<int, 1>{});
+        else if (L == 2)
+          store(std::integral_constant<int, 2>{});
+        else if (L == 3)
+          store(std::integral_constant<int, 3>{});
+        else if (L == 4)
+          store(std::integral_constant<int, 4>{});
+      }
+      double py[3] = {0.0, 0.0, 0.0};
+      for (int j = 0; j < nc; ++j)
+        for (int nu = 0; nu < n; ++nu)
+          py[j] += phi[nu] * Yh(nu, j);
+      for (int j = 0; j < nc; ++j) {
+        const double wpy = w * py[j];
+        for (int mu = 0; mu < n; ++mu)
+          SY[mu + size_t(n) * j] += phi[mu] * wpy;
+      }
+    }
+    return SY;
+  };
+
+  const double h = 1e-5;
+  double max_err = 0.0, max_val = 0.0;
+  for (int a = 0; a < natom; ++a) {
+    for (int d = 0; d < 3; ++d) {
+      auto ap = mol, am = mol;
+      ap[a].r[d] += h;
+      am[a].r[d] -= h;
+      const auto sp = snum_Y(ap), sm = snum_Y(am);
+      const int X = 3 * a + d;
+      for (int j = 0; j < nc; ++j) {
+        for (int mu = 0; mu < n; ++mu) {
+          const double fd = (sp[mu + size_t(n) * j] - sm[mu + size_t(n) * j]) / (2.0 * h);
+          const double an = dSY(mu, X * nc + j);
+          max_err = std::max(max_err, std::abs(an - fd));
+          max_val = std::max(max_val, std::abs(an));
+        }
+      }
+    }
+  }
+  std::printf("COSX overlap_derivatives pure=%d: max |an - fd| %.2e (max %.2e)\n", pure, max_err,
+              max_val);
+  CHECK(max_err < 1e-7 * max_val);
 }

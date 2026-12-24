@@ -408,10 +408,6 @@ Matrix COSXPlan::gradient(const std::vector<Matrix> &Ds, double threshold, doubl
 } // namespace kint
 
 namespace kint {
-Matrix COSXPlan::overlap_derivatives(const Matrix &, const std::vector<int> &) const {
-  throw std::runtime_error("kint::COSXPlan::overlap_derivatives: device backends only");
-}
-
 COSXPlan::HessianTerms COSXPlan::hessian_terms(const Matrix &, const Matrix &, const Matrix &,
                                                const std::vector<int> &, double, double,
                                                bool) const {

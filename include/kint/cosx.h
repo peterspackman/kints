@@ -92,8 +92,7 @@ public:
   // d S_num / dX Y for each nuclear coordinate X = 3 A + d (nbf x nc
   // column blocks, X-major), S_num = sum_g w_g phi(r_g) phi(r_g)^T the
   // grid's overlap: the basis functions moving with their atoms, the points
-  // with theirs and the partition weights differentiated. Device backends
-  // only.
+  // with theirs and the partition weights differentiated.
   Matrix overlap_derivatives(const Matrix &Y, const std::vector<int> &shell_atom) const;
 
   int nshell_pairs() const;
