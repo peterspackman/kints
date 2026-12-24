@@ -274,6 +274,13 @@ public:
   bool df_exchange_gradient(const double *C, int o, double *grad, int ozaki_moduli = -1,
                             double omega = 0.0, double metric_ridge = 0.0,
                             const double *ridge_scale = nullptr) const;
+  // The density-fitted Coulomb gradient of symmetric total density P (n x n),
+  // dE_J/dR for E_J = 1/2 b^T V^-1 b with b_R = sum_ab (ab|R) P_ab and
+  // V = (P|Q):
+  //   sum_abR P_ab c_R d(ab|R)/dR - 1/2 sum_RS c_R c_S dV_RS/dR,  c = V^-1 b.
+  // Per AO shell then per aux shell, (nshell + aux_nshells) x 3 column-major.
+  // False (grad untouched) when V is not positive definite.
+  bool df_coulomb_gradient(const double *P, double *grad) const;
   // sum_PQ G_PQ d(P|Q)/dR (G naux x naux), per aux shell, naux shells x 3.
   void coulomb_2c_gradient(const double *G, double *grad) const;
   // (P|Q) over the aux basis, naux x naux.

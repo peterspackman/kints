@@ -429,6 +429,90 @@ bool TwoElectron::df_exchange_gradient(const double *C, int o, double *grad, int
   return true;
 }
 
+bool TwoElectron::df_coulomb_gradient(const double *P, double *grad) const {
+  using linalg::Op;
+  const auto &im = *m_impl;
+  const int n = nbf(), na = naux(), nsh = im.ao.nshells(), nsa = aux_nshells();
+  const auto off = aux_offsets();
+  kint::Matrix L = na ? kint::IntegralPlan::coulomb_2c(im.aux) : kint::Matrix();
+  if (na && linalg::potrf_lower(na, L.data(), na) != 0)
+    return false;
+  HostMatrix out(grad, nsh + nsa, 3);
+  Kokkos::deep_copy(out, 0.0);
+  if (na == 0)
+    return true;
+  const auto Pd = in_matrix(P, n, n);
+  const size_t fb = linalg::free_bytes();
+  const size_t max_bytes = std::min<size_t>(size_t(2) << 30, fb / 2);
+  const size_t budget =
+      std::max<size_t>(size_t(1) << 24, max_bytes / sizeof(double));
+  std::vector<std::pair<int, int>> chunks;
+  for (int s0 = 0; s0 < nsa;) {
+    int s1 = s0 + 1;
+    while (s1 < nsa && size_t(n) * n * (off[s1 + 1] - off[s0]) <= budget)
+      ++s1;
+    chunks.push_back({s0, s1});
+    s0 = s1;
+  }
+  int nfmax = 0;
+  for (const auto &[s0, s1] : chunks)
+    nfmax = std::max(nfmax, off[s1] - off[s0]);
+  Kokkos::View<double *, MemSpace> buf(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::dfj_buf"),
+      size_t(n) * n * nfmax);
+  Kokkos::View<double *, MemSpace> c(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::dfj_c"), na);
+  // Pass 1: b_R = sum_ab (ab|R) P_ab
+  for (const auto &[s0, s1] : chunks) {
+    const auto aux = im.aux_range(s0, s1);
+    const int nf = aux.nbf();
+    kint::Tensor3 t(buf.data(), n, n, nf);
+    im.plan->coulomb_3c(aux, t);
+    linalg::gemm(Op::T, Op::N, nf, 1, n * n, 1.0, t.data(), n * n, Pd.data(), n * n, 0.0,
+                 c.data() + off[s0], nf);
+  }
+  // Solve V c = b via L L^T c = b
+  linalg::trsm_lower(linalg::Side::Left, Op::N, na, 1, 1.0, L.data(), na, c.data(), na);
+  linalg::trsm_lower(linalg::Side::Left, Op::T, na, 1, 1.0, L.data(), na, c.data(), na);
+  L = {};
+  // Pass 2: sum_abR P_ab c_R d(ab|R)/dR
+  const size_t nn = size_t(n) * n;
+  for (const auto &[s0, s1] : chunks) {
+    const auto aux = im.aux_range(s0, s1);
+    const int nf = aux.nbf(), o0 = off[s0];
+    double *gp = buf.data();
+    const double *pp = Pd.data(), *cp = c.data();
+    Kokkos::parallel_for(
+        "kint::host::dfj_G", Range<>(0, nn * nf), KOKKOS_LAMBDA(const size_t w) {
+          gp[w] = pp[w % nn] * cp[o0 + w / nn];
+        });
+    const auto g = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{},
+        im.plan->coulomb_3c_gradient(aux, kint::Tensor3(buf.data(), n, n, nf), im.fp32));
+    for (int i = 0; i < nsh; ++i)
+      for (int d = 0; d < 3; ++d)
+        out(i, d) += g(i, d);
+    for (int r = s0; r < s1; ++r)
+      for (int d = 0; d < 3; ++d)
+        out(nsh + r, d) += g(nsh + r - s0, d);
+  }
+  buf = {};
+  // 2-centre metric term: -1/2 sum_RS c_R c_S dV_RS/dR
+  kint::Matrix M(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::dfj_M"), na, na);
+  const double *cp = c.data();
+  Kokkos::parallel_for(
+      "kint::host::dfj_cc",
+      Kokkos::MDRangePolicy<ExecSpace, Kokkos::Rank<2>>({0, 0}, {na, na}),
+      KOKKOS_LAMBDA(const int i, const int j) { M(i, j) = cp[i] * cp[j]; });
+  c = {};
+  const auto g2 = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace{}, kint::IntegralPlan::coulomb_2c_gradient(im.aux, M, im.fp32));
+  for (int r = 0; r < nsa; ++r)
+    for (int d = 0; d < 3; ++d)
+      out(nsh + r, d) -= 0.5 * g2(r, d);
+  return true;
+}
+
 void TwoElectron::coulomb_2c_gradient(const double *G, double *grad) const {
   const int na = naux();
   const auto g =

@@ -434,3 +434,86 @@ TEST_CASE("density-fitted exchange gradient against finite differences", "[gradi
               ozaki, omega, err, big);
   CHECK(err / big < 1e-7);
 }
+
+TEST_CASE("df_coulomb_gradient against finite differences", "[grad][df]") {
+  const bool pure = GENERATE(true, false);
+  const std::vector<host::Shell> ao0 = {
+      {0, {0.0, 0.0, 0.0}, {3.42525, 0.62391, 0.16886}, {0.15433, 0.53533, 0.44463}},
+      {1, {0.3, -0.2, 0.1}, {1.2, 0.35}, {0.4, 0.7}},
+      {2, {1.1, 0.4, -0.5}, {0.9, 0.25}, {0.5, 0.6}},
+  };
+  const std::vector<host::Shell> aux0 = {
+      {0, {0.1, 0.0, 0.0}, {2.0, 0.5}, {0.5, 0.6}},
+      {1, {0.6, 0.2, -0.3}, {1.1}, {1.0}},
+      {2, {1.0, 0.3, -0.4}, {0.7}, {1.0}},
+  };
+  host::TwoElectron t(ao0, pure);
+  t.set_aux(aux0, pure);
+  const int n = t.nbf(), nsh = int(ao0.size()), nsa = int(aux0.size());
+  std::vector<double> P(size_t(n) * n);
+  for (int j = 0; j < n; ++j)
+    for (int i = 0; i <= j; ++i) {
+      const double v = std::sin(0.7 * (i + 1) + 1.3 * (j + 1)) * 0.4;
+      P[i + size_t(n) * j] = P[j + size_t(n) * i] = v;
+    }
+  auto energy = [&](const std::vector<host::Shell> &a, const std::vector<host::Shell> &x) {
+    host::TwoElectron te(a, pure);
+    te.set_aux(x, pure);
+    const int na = te.naux();
+    std::vector<double> V(size_t(na) * na), t3(size_t(n) * n * na), b(na, 0.0);
+    te.coulomb_2c(V.data());
+    te.coulomb_3c(0, int(x.size()), t3.data());
+    for (int r = 0; r < na; ++r)
+      for (int ij = 0; ij < n * n; ++ij)
+        b[r] += t3[ij + size_t(n) * n * r] * P[ij];
+    // Cholesky solve V c = b on host
+    std::vector<double> L = V;
+    for (int j = 0; j < na; ++j) {
+      double s = L[j + size_t(na) * j];
+      for (int k = 0; k < j; ++k)
+        s -= L[j + size_t(na) * k] * L[j + size_t(na) * k];
+      L[j + size_t(na) * j] = std::sqrt(s);
+      for (int i = j + 1; i < na; ++i) {
+        double u = L[i + size_t(na) * j];
+        for (int k = 0; k < j; ++k)
+          u -= L[i + size_t(na) * k] * L[j + size_t(na) * k];
+        L[i + size_t(na) * j] = u / L[j + size_t(na) * j];
+      }
+    }
+    std::vector<double> c = b;
+    for (int i = 0; i < na; ++i) {
+      for (int k = 0; k < i; ++k)
+        c[i] -= L[i + size_t(na) * k] * c[k];
+      c[i] /= L[i + size_t(na) * i];
+    }
+    for (int i = na - 1; i >= 0; --i) {
+      for (int k = i + 1; k < na; ++k)
+        c[i] -= L[k + size_t(na) * i] * c[k];
+      c[i] /= L[i + size_t(na) * i];
+    }
+    double e = 0.0;
+    for (int r = 0; r < na; ++r)
+      e += b[r] * c[r];
+    return 0.5 * e;
+  };
+  std::vector<double> g(size_t(nsh + nsa) * 3);
+  REQUIRE(t.df_coulomb_gradient(P.data(), g.data()));
+  const double h = 1e-4;
+  double err = 0.0, big = 0.0;
+  for (int s = 0; s < nsh + nsa; ++s)
+    for (int d = 0; d < 3; ++d) {
+      double e[2];
+      for (int k = 0; k < 2; ++k) {
+        auto a = ao0;
+        auto x = aux0;
+        auto &c = s < nsh ? a[s].center : x[s - nsh].center;
+        c[d] += k ? -h : h;
+        e[k] = energy(a, x);
+      }
+      const double fd = (e[0] - e[1]) / (2 * h);
+      err = std::max(err, std::abs(fd - g[s + size_t(nsh + nsa) * d]));
+      big = std::max(big, std::abs(fd));
+    }
+  std::printf("pure=%d DF coulomb gradient: worst error %.2e of %.2e\n", pure, err, big);
+  CHECK(err / big < 1e-7);
+}
