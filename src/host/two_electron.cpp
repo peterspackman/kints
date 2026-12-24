@@ -1,5 +1,6 @@
 #include "df/metric_ridge.h"
 #include "host/common.h"
+#include "host/md_integrals.h"
 #include <algorithm>
 #include <kint/df.h>
 #include <kint/eri.h>
@@ -33,6 +34,8 @@ struct TwoElectron::Impl {
     return *p;
   }
   std::unique_ptr<kint::IntegralPlan> plan;
+  std::vector<Shell> ao_shells;
+  bool ao_pure{true};
   kint::Basis aux;
   std::vector<Shell> aux_shells;
   bool aux_pure{true};
@@ -45,6 +48,8 @@ bool TwoElectron::available() { return true; }
 TwoElectron::TwoElectron(const std::vector<Shell> &ao, bool pure) {
   initialize();
   m_impl = std::make_unique<Impl>();
+  m_impl->ao_shells = ao;
+  m_impl->ao_pure = pure;
   m_impl->ao = to_basis(ao, pure);
   m_impl->plan = std::make_unique<kint::IntegralPlan>(m_impl->ao);
 }
@@ -148,19 +153,85 @@ kint::Basis TwoElectron::Impl::aux_range(int s0, int s1) const {
   return to_basis({aux_shells.begin() + s0, aux_shells.begin() + s1}, aux_pure);
 }
 
-void TwoElectron::coulomb_3c(int s0, int s1, double *out) const {
+void TwoElectron::coulomb_3c(int s0, int s1, double *out, double omega) const {
   const auto aux = m_impl->aux_range(s0, s1);
-  const int n = nbf();
-  if constexpr (std::is_same_v<MemSpace, Kokkos::HostSpace>) {
-    m_impl->plan->coulomb_3c(aux, kint::Tensor3(out, n, n, aux.nbf()));
+  const int n = nbf(), na = aux.nbf();
+  auto run = [&](double w, double *dst) {
+    if constexpr (std::is_same_v<MemSpace, Kokkos::HostSpace>) {
+      m_impl->plan->coulomb_3c(aux, kint::Tensor3(dst, n, n, na), w);
+    } else {
+      kint::Tensor3 t(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c"), n, n, na);
+      m_impl->plan->coulomb_3c(aux, t, w);
+      Kokkos::deep_copy(Kokkos::View<double ***, Kokkos::LayoutLeft, Kokkos::HostSpace,
+                                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst, n, n, na),
+                        t);
+    }
+  };
+  if (omega >= 0.0) {
+    run(omega, out);
   } else {
-    kint::Tensor3 t(Kokkos::view_alloc(Kokkos::WithoutInitializing, "kint::host::3c"), n, n,
-                    aux.nbf());
-    m_impl->plan->coulomb_3c(aux, t);
-    Kokkos::deep_copy(Kokkos::View<double ***, Kokkos::LayoutLeft, Kokkos::HostSpace,
-                                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>(out, n, n, aux.nbf()),
-                      t);
+    // erfc(|omega| r)/r = 1/r - erf(|omega| r)/r
+    run(0.0, out);
+    std::vector<double> lr(size_t(n) * n * na);
+    run(-omega, lr.data());
+    for (size_t i = 0; i < lr.size(); ++i)
+      out[i] -= lr[i];
   }
+}
+
+void TwoElectron::coulomb_3c_rij_deriv(const double *D, const double *d,
+                                       const std::vector<int> &ao_atom,
+                                       const std::vector<int> &aux_atom, int natom, double *G_out,
+                                       double *F_out, double omega) const {
+  md_coulomb_3c_rij_deriv(m_impl->ao_shells, m_impl->ao_pure, m_impl->aux_shells, m_impl->aux_pure,
+                          D, d, ao_atom, aux_atom, natom, G_out, F_out, omega);
+}
+
+void TwoElectron::coulomb_3c_rik_half_deriv(const double *C, int nocc, int atom_A,
+                                            const std::vector<int> &ao_atom,
+                                            const std::vector<int> &aux_atom, double *B_out,
+                                            double omega) const {
+  md_coulomb_3c_rik_half_deriv(m_impl->ao_shells, m_impl->ao_pure, m_impl->aux_shells,
+                               m_impl->aux_pure, C, nocc, atom_A, ao_atom, aux_atom, B_out, omega);
+}
+
+void TwoElectron::coulomb_3c_hessian(const double *G, const std::vector<int> &ao_atom,
+                                     const std::vector<int> &aux_atom, int natom, double *H,
+                                     double omega) const {
+  md_coulomb_3c_hessian(m_impl->ao_shells, m_impl->ao_pure, m_impl->aux_shells, m_impl->aux_pure, G,
+                        nullptr, nullptr, ao_atom, aux_atom, natom, H, omega);
+}
+
+void TwoElectron::coulomb_3c_hessian_separable(const double *D, const double *d,
+                                               const std::vector<int> &ao_atom,
+                                               const std::vector<int> &aux_atom, int natom,
+                                               double *H, double omega) const {
+  md_coulomb_3c_hessian(m_impl->ao_shells, m_impl->ao_pure, m_impl->aux_shells, m_impl->aux_pure,
+                        nullptr, D, d, ao_atom, aux_atom, natom, H, omega);
+}
+
+void TwoElectron::schwarz(double *S, double omega) const {
+  md_schwarz(m_impl->ao_shells, m_impl->ao_pure, S, omega);
+}
+
+void TwoElectron::four_center_packed(double *A, double threshold, double omega) const {
+  md_four_center_packed(m_impl->ao_shells, m_impl->ao_pure, A, threshold, omega);
+}
+
+void TwoElectron::four_center_tensor(double *T, double threshold, double omega) const {
+  md_four_center_tensor(m_impl->ao_shells, m_impl->ao_pure, T, threshold, omega);
+}
+
+void TwoElectron::ao_direct_half_transform(const double *C, int nblk, double *H, double threshold,
+                                           double omega) const {
+  md_ao_direct_half_transform(m_impl->ao_shells, m_impl->ao_pure, C, nblk, H, threshold, omega);
+}
+
+void TwoElectron::mixed_basis_jk(const std::vector<Shell> &D_shells, bool D_pure, const double *D,
+                                 bool with_coulomb, double *G, double threshold,
+                                 double omega) const {
+  md_mixed_basis_jk(m_impl->ao_shells, m_impl->ao_pure, D_shells, D_pure, D, with_coulomb, G,
+                    threshold, omega);
 }
 
 void TwoElectron::coulomb_3c_gradient(const double *G, int s0, int s1, double *grad) const {

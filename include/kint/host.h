@@ -168,6 +168,13 @@ public:
                              const std::vector<std::array<double, 3>> &points, double *out) const;
   // Two-centre Coulomb matrix (P|Q) for an arbitrary basis (up to l = 6), nbf x nbf column-major.
   static void coulomb_2c(const std::vector<Shell> &basis, bool pure, double *M, double omega = 0.0);
+  // Two-centre Coulomb nabla (nabla_d P | Q), [nbf, nbf, 3] column-major (matches int2c2e_ip1).
+  static void coulomb_2c_nabla(const std::vector<Shell> &basis, bool pure, double *out,
+                               double omega = 0.0);
+  // Two-centre Coulomb Hessian sum_{PQ} M_{PQ} d^2(P|Q)/(dX dY), [3*natom, 3*natom] column-major.
+  static void coulomb_2c_hessian(const std::vector<Shell> &basis, bool pure, const double *M,
+                                 const std::vector<int> &shell_atom, int natom, double *H,
+                                 double omega = 0.0);
   // G(3*A + x, k) = d/dR_{A,x} sum_ab D(a, b) <a| 1/|r - s_k| |b> (3*natom x npts).
   void point_charge_potential_derivatives(const double *D,
                                           const std::vector<std::array<double, 3>> &points,
@@ -280,7 +287,42 @@ public:
   // First aux function of each aux shell, and one past the last.
   std::vector<int> aux_offsets() const;
   // (ab|P) for the aux shells [s0, s1): n x n x (their functions).
-  void coulomb_3c(int s0, int s1, double *out) const;
+  // omega > 0: erf(omega r)/r; omega < 0: erfc(|omega| r)/r; 0: 1/r.
+  void coulomb_3c(int s0, int s1, double *out, double omega = 0.0) const;
+  // RI-J 3c derivative terms:
+  //   G_out(P, 3*A+x) = sum_{ab} D_{ab} d(ab|P)/dR_{A,x} [naux, 3*natom] (if non-null)
+  //   F_out(a, b, 3*A+x) = 2 sum_P d_P d(ab|P)/dR_{A,x} [nbf, nbf, 3*natom] (if non-null)
+  void coulomb_3c_rij_deriv(const double *D, const double *d, const std::vector<int> &ao_atom,
+                            const std::vector<int> &aux_atom, int natom, double *G_out,
+                            double *F_out, double omega = 0.0) const;
+  // RI-K 3c half-transform derivative for atom_A:
+  //   B_out(mu, i + nocc * P, x) = sum_nu (d/dR_{A,x} (mu nu | P)) C(nu, i), [nbf, nocc*naux, 3].
+  void coulomb_3c_rik_half_deriv(const double *C, int nocc, int atom_A,
+                                 const std::vector<int> &ao_atom, const std::vector<int> &aux_atom,
+                                 double *B_out, double omega = 0.0) const;
+  // 3c Coulomb skeleton Hessian: sum_{ab,P} G(a,b,P) d^2(ab|P)/(dX dY), [3*natom, 3*natom].
+  void coulomb_3c_hessian(const double *G, const std::vector<int> &ao_atom,
+                          const std::vector<int> &aux_atom, int natom, double *H,
+                          double omega = 0.0) const;
+  // Separable 3c Hessian with G(a, b, P) = D(a, b) * d(P) (no n^2*naux buffer).
+  void coulomb_3c_hessian_separable(const double *D, const double *d,
+                                    const std::vector<int> &ao_atom,
+                                    const std::vector<int> &aux_atom, int natom, double *H,
+                                    double omega = 0.0) const;
+  // Schwarz matrix S(p, q) = max_{i in p, j in q} sqrt(|(ij|ij)|), [nsh, nsh] column-major.
+  void schwarz(double *S, double omega = 0.0) const;
+  // Packed symmetric 4c ERIs A(P, Q) = (mu nu | lam sig), [npair, npair], P = b*(b+1)/2 + a (a<=b).
+  void four_center_packed(double *A, double threshold = 1e-12, double omega = 0.0) const;
+  // Full 4c tensor T(a, b, c, d), [nbf, nbf, nbf, nbf] column-major.
+  void four_center_tensor(double *T, double threshold = 1e-12, double omega = 0.0) const;
+  // AO-direct first-quarter MO transform H(i, nu, rho, sig) = sum_mu C(mu, i) (mu nu | rho sig),
+  // [nblk, nbf, nbf, nbf] column-major.
+  void ao_direct_half_transform(const double *C, int nblk, double *H, double threshold = 1e-12,
+                                double omega = 0.0) const;
+  // Mixed-basis JK: G(p, q) = (with_coulomb ? 2 sum_{rs} (pq|rs) D_{rs} : 0) - sum_{rs} (pr|qs) D_{rs}.
+  void mixed_basis_jk(const std::vector<Shell> &D_shells, bool D_pure, const double *D,
+                      bool with_coulomb, double *G, double threshold = 1e-12,
+                      double omega = 0.0) const;
   // sum_abP G_abP d(ab|P)/dR over the aux shells [s0, s1), G as
   // n x n x (their functions): per AO shell then per aux shell of the range,
   // (nshell + s1 - s0) x 3 column-major.

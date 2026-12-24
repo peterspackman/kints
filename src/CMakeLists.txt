@@ -95,7 +95,7 @@ endif()
 # Host-only facade: callers include <kint/host.h> and link kint::host; Kokkos
 # and the device toolchain stay private to kint.
 set(KINT_HOST_SOURCES host/one_electron.cpp host/jk.cpp host/linalg.cpp host/two_electron.cpp
-  host/xc.cpp)
+  host/xc.cpp host/md_integrals.cpp)
 kint_device_sources(${KINT_HOST_SOURCES})
 add_library(kint_host ${KINT_HOST_SOURCES})
 add_library(kint::host ALIAS kint_host)

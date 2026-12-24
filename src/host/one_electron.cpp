@@ -1,4 +1,5 @@
 #include "host/common.h"
+#include "host/md_integrals.h"
 #include <cstdlib>
 #include <kint/integrals.h>
 
@@ -116,6 +117,17 @@ void OneElectron::coulomb_2c(const std::vector<Shell> &basis, bool pure, double 
   const auto Md = kint::IntegralPlan::coulomb_2c(bs, omega);
   const int n = bs.nbf();
   Kokkos::deep_copy(HostMatrix(M, n, n), Md);
+}
+void OneElectron::coulomb_2c_nabla(const std::vector<Shell> &basis, bool pure, double *out,
+                                   double omega) {
+  initialize();
+  md_coulomb_2c_nabla(basis, pure, out, omega);
+}
+void OneElectron::coulomb_2c_hessian(const std::vector<Shell> &basis, bool pure, const double *M,
+                                     const std::vector<int> &shell_atom, int natom, double *H,
+                                     double omega) {
+  initialize();
+  md_coulomb_2c_hessian(basis, pure, M, shell_atom, natom, H, omega);
 }
 void OneElectron::point_charge_potential_derivatives(
     const double *D, const std::vector<std::array<double, 3>> &points,
