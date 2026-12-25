@@ -44,4 +44,20 @@ void md_mixed_basis_jk(const std::vector<Shell> &ao, bool ao_pure, const std::ve
                        bool D_pure, const double *D, bool with_coulomb, double *G, double threshold,
                        double omega);
 
+void md_general_k(const std::vector<Shell> &ao, bool pure, const double *D, double *K,
+                  double threshold, double omega);
+
+void md_jk_grad_matrices(const std::vector<Shell> &ao, bool pure, const double *D_j,
+                         const std::vector<const double *> &D_k, double *J_out,
+                         const std::vector<double *> &K_out, double threshold, double omega);
+
+void md_jk_derivative_fock(const std::vector<Shell> &ao, bool pure, const double *Pt,
+                           const double *Pa, const double *Pb, double jf, double kf,
+                           const std::vector<int> &shell_atom, int natom, double *F_a, double *F_b,
+                           double threshold, double omega);
+
+void md_jk_hessian(const std::vector<Shell> &ao, bool pure, const double *Pt, const double *Pa,
+                   const double *Pb, double jf, double kf, const std::vector<int> &shell_atom,
+                   int natom, double *H, double threshold, double omega);
+
 } // namespace kint::host::detail

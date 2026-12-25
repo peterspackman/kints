@@ -13,6 +13,8 @@ int int2c2e_ip1_sph(double *, int *, int *, int *, int, int *, int, double *, vo
 int int2c2e_ip1_cart(double *, int *, int *, int *, int, int *, int, double *, void *, double *);
 int int2e_sph(double *, int *, int *, int *, int, int *, int, double *, void *, double *);
 int int2e_cart(double *, int *, int *, int *, int, int *, int, double *, void *, double *);
+int int2e_ip1_sph(double *, int *, int *, int *, int, int *, int, double *, void *, double *);
+int int2e_ip1_cart(double *, int *, int *, int *, int, int *, int, double *, void *, double *);
 }
 
 using namespace kint;
@@ -458,4 +460,222 @@ TEST_CASE("4c packed, tensor, half-transform, Schwarz, and mixed-basis JK match 
               et / bt, ep / bt, eh / bh, es / bs, eg / bg, ek / bg);
   CHECK(eg / bg < 1e-12);
   CHECK(ek / bg < 1e-12);
+}
+
+TEST_CASE("4c general_k, jk_grad_matrices, jk_derivative_fock, and jk_hessian", "[md]") {
+  const bool pure = GENERATE(true, false);
+  const auto [ao, ao_atom] = split_shells(ao_shells_small());
+  const int natom = int(atoms.size()), n3 = 3 * natom;
+  host::TwoElectron te(ao, pure);
+  const int n = te.nbf(), nsh = int(ao.size());
+  const size_t nn = size_t(n) * n;
+
+  // Non-symmetric D for general_k & K_grad, symmetric Dj/Pa/Pb for J/Fock/Hess
+  std::vector<double> Dns(nn), Dj(nn), Pa(nn), Pb(nn), Pt(nn);
+  for (int j = 0; j < n; ++j)
+    for (int i = 0; i < n; ++i) {
+      Dns[j * n + i] = std::sin(0.2 + 0.17 * i + 0.31 * j);
+      if (i <= j) {
+        Dj[j * n + i] = Dj[i * n + j] = std::cos(0.4 + 0.13 * i + 0.21 * j);
+        Pa[j * n + i] = Pa[i * n + j] = std::sin(0.5 + 0.19 * i + 0.11 * j);
+        Pb[j * n + i] = Pb[i * n + j] = std::cos(0.7 + 0.23 * i + 0.09 * j);
+      }
+    }
+  for (size_t i = 0; i < nn; ++i)
+    Pt[i] = Pa[i] + Pb[i];
+
+  // Build libcint reference system
+  CintSystem cs;
+  cs.env.assign(PTR_ENV_START, 0.0);
+  for (auto &a : atoms)
+    cs.add_centre(a.r, a.Z);
+  for (size_t i = 0; i < ao.size(); ++i) {
+    cs.ao_shells.push_back(cs.nbas);
+    cs.add_shell({ao[i].l, ao[i].center, ao[i].exponents, ao[i].coefficients}, ao_atom[i], !pure);
+  }
+  std::vector<int> foff;
+  {
+    int f = 0;
+    for (const auto &s : ao) {
+      foff.push_back(f);
+      f += nfun(s.l, pure);
+    }
+  }
+
+  // 1. general_k vs libcint int2e
+  std::vector<double> Tref(size_t(n) * n * n * n, 0.0);
+  auto fn2e = pure ? int2e_sph : int2e_cart;
+  for (int p = 0; p < nsh; ++p)
+    for (int q = 0; q < nsh; ++q)
+      for (int r = 0; r < nsh; ++r)
+        for (int s = 0; s < nsh; ++s) {
+          const int np = nfun(ao[p].l, pure), nq = nfun(ao[q].l, pure);
+          const int nr = nfun(ao[r].l, pure), ns = nfun(ao[s].l, pure);
+          std::vector<double> buf(size_t(np) * nq * nr * ns, 0.0);
+          int shls[4] = {p, q, r, s};
+          fn2e(buf.data(), nullptr, shls, cs.atm.data(), cs.natm, cs.bas.data(), cs.nbas,
+               cs.env.data(), nullptr, nullptr);
+          size_t idx = 0;
+          for (int i3 = 0; i3 < ns; ++i3)
+            for (int i2 = 0; i2 < nr; ++i2)
+              for (int i1 = 0; i1 < nq; ++i1)
+                for (int i0 = 0; i0 < np; ++i0, ++idx)
+                  Tref[(((size_t(foff[s] + i3) * n + (foff[r] + i2)) * n + (foff[q] + i1)) * n) +
+                       (foff[p] + i0)] = buf[idx];
+        }
+  std::vector<double> Kgot(nn);
+  te.general_k(Dns.data(), Kgot.data(), 1e-14, 0.0);
+  double egk = 0.0, bgk = 0.0;
+  for (int q = 0; q < n; ++q)
+    for (int p = 0; p < n; ++p) {
+      double ref = 0.0;
+      for (int s = 0; s < n; ++s)
+        for (int r = 0; r < n; ++r)
+          ref += Tref[(((size_t(s) * n + q) * n + r) * n) + p] * Dns[s * n + r];
+      egk = std::max(egk, std::abs(Kgot[q * n + p] - ref));
+      bgk = std::max(bgk, std::abs(ref));
+    }
+  CHECK(egk / bgk < 1e-12);
+
+  // 2. jk_grad_matrices vs libcint int2e_ip1 (-nabla = d/dR)
+  auto fnip1 = pure ? int2e_ip1_sph : int2e_ip1_cart;
+  std::vector<double> Jg_ref(3 * nn, 0.0), Kg_ref(3 * nn, 0.0);
+  for (int p = 0; p < nsh; ++p)
+    for (int q = 0; q < nsh; ++q)
+      for (int r = 0; r < nsh; ++r)
+        for (int s = 0; s < nsh; ++s) {
+          const int np = nfun(ao[p].l, pure), nq = nfun(ao[q].l, pure);
+          const int nr = nfun(ao[r].l, pure), ns = nfun(ao[s].l, pure);
+          const size_t ne = size_t(np) * nq * nr * ns;
+          std::vector<double> buf(3 * ne, 0.0);
+          int shls[4] = {p, q, r, s};
+          fnip1(buf.data(), nullptr, shls, cs.atm.data(), cs.natm, cs.bas.data(), cs.nbas,
+                cs.env.data(), nullptr, nullptr);
+          for (int x = 0; x < 3; ++x) {
+            size_t idx = 0;
+            for (int i3 = 0; i3 < ns; ++i3) {
+              const size_t d = foff[s] + i3;
+              for (int i2 = 0; i2 < nr; ++i2) {
+                const size_t c = foff[r] + i2;
+                for (int i1 = 0; i1 < nq; ++i1) {
+                  const size_t b = foff[q] + i1;
+                  for (int i0 = 0; i0 < np; ++i0, ++idx) {
+                    const size_t a = foff[p] + i0;
+                    const double v = -buf[x * ne + idx]; // d/dR_a = -nabla_a
+                    Jg_ref[x * nn + b * n + a] += v * Dj[d * n + c];
+                    Kg_ref[x * nn + c * n + a] += v * Dns[d * n + b];
+                  }
+                }
+              }
+            }
+          }
+        }
+  std::vector<double> Jg_got(3 * nn), Kg_got(3 * nn);
+  te.jk_grad_matrices(Dj.data(), {Dns.data()}, Jg_got.data(), {Kg_got.data()}, 1e-14, 0.0);
+  double ejg = 0.0, bjg = 0.0, ekg = 0.0, bkg = 0.0;
+  for (size_t i = 0; i < 3 * nn; ++i) {
+    ejg = std::max(ejg, std::abs(Jg_got[i] - Jg_ref[i]));
+    bjg = std::max(bjg, std::abs(Jg_ref[i]));
+    ekg = std::max(ekg, std::abs(Kg_got[i] - Kg_ref[i]));
+    bkg = std::max(bkg, std::abs(Kg_ref[i]));
+  }
+  CHECK(ejg / bjg < 1e-12);
+  CHECK(ekg / bkg < 1e-12);
+
+  // 3. jk_derivative_fock & jk_hessian (R & U, omega = 0.0 & 0.3) vs central FD
+  const double jf = 1.0, kf = 0.75;
+  for (double omega : {0.0, 0.3}) {
+    // Restricted: Pt = 2 Pa
+    std::vector<double> Pt_r(nn);
+    for (size_t i = 0; i < nn; ++i)
+      Pt_r[i] = 2.0 * Pa[i];
+
+    std::vector<double> Fr(nn * n3), Fa_u(nn * n3), Fb_u(nn * n3);
+    te.jk_derivative_fock(Pt_r.data(), Pa.data(), nullptr, jf, kf, ao_atom, natom, Fr.data(),
+                          nullptr, 1e-14, omega);
+    te.jk_derivative_fock(Pt.data(), Pa.data(), Pb.data(), jf, kf, ao_atom, natom, Fa_u.data(),
+                          Fb_u.data(), 1e-14, omega);
+
+    std::vector<double> Hr(n3 * n3), Hu(n3 * n3);
+    te.jk_hessian(Pt_r.data(), Pa.data(), nullptr, jf, kf, ao_atom, natom, Hr.data(), 1e-14, omega);
+    te.jk_hessian(Pt.data(), Pa.data(), Pb.data(), jf, kf, ao_atom, natom, Hu.data(), 1e-14, omega);
+
+    const double hf = 1e-5, hh = 1e-4;
+    double efr = 0.0, bfr = 0.0, efu = 0.0, bfu = 0.0;
+    double ehr = 0.0, bhr = 0.0, ehu = 0.0, bhu = 0.0;
+    for (int a = 0; a < natom; ++a)
+      for (int d = 0; d < 3; ++d) {
+        const int col = 3 * a + d;
+        auto shifted = [&](double delta) {
+          auto m = ao;
+          for (size_t s = 0; s < m.size(); ++s)
+            if (ao_atom[s] == a)
+              m[s].center[d] += delta;
+          return m;
+        };
+        // FD for Fock derivatives: F_r = jf J[Pt_r] - kf K[Pa], F_ua = jf J[Pt] - kf K[Pa]
+        auto eval_f = [&](double delta, std::vector<double> &fr, std::vector<double> &fua,
+                          std::vector<double> &fub) {
+          host::TwoElectron tev(shifted(delta), pure);
+          std::vector<double> J0(nn), J1(nn), K0(nn), K1(nn);
+          tev.jk({Pt_r.data(), Pt.data()}, {J0.data(), J1.data()}, {}, 1e-14, omega);
+          tev.jk({Pa.data(), Pb.data()}, {}, {K0.data(), K1.data()}, 1e-14, omega);
+          fr.resize(nn);
+          fua.resize(nn);
+          fub.resize(nn);
+          for (size_t i = 0; i < nn; ++i) {
+            fr[i] = jf * J0[i] - kf * K0[i];
+            fua[i] = jf * J1[i] - kf * K0[i];
+            fub[i] = jf * J1[i] - kf * K1[i];
+          }
+        };
+        std::vector<double> frp, frm, fuap, fuam, fubp, fubm;
+        eval_f(+hf, frp, fuap, fubp);
+        eval_f(-hf, frm, fuam, fubm);
+        for (size_t i = 0; i < nn; ++i) {
+          const double r_fd = (frp[i] - frm[i]) / (2.0 * hf);
+          const double ua_fd = (fuap[i] - fuam[i]) / (2.0 * hf);
+          const double ub_fd = (fubp[i] - fubm[i]) / (2.0 * hf);
+          efr = std::max(efr, std::abs(Fr[size_t(col) * nn + i] - r_fd));
+          bfr = std::max(bfr, std::abs(r_fd));
+          efu = std::max(efu, std::abs(Fa_u[size_t(col) * nn + i] - ua_fd));
+          efu = std::max(efu, std::abs(Fb_u[size_t(col) * nn + i] - ub_fd));
+          bfu = std::max(bfu, std::max(std::abs(ua_fd), std::abs(ub_fd)));
+        }
+
+        // FD for Hessian from jk_gradient
+        auto eval_g = [&](double delta, std::vector<double> &gr, std::vector<double> &gu) {
+          host::TwoElectron tev(shifted(delta), pure);
+          std::vector<double> gsr(nsh * 3), gsu(nsh * 3);
+          tev.jk_gradient(Pt_r.data(), {Pa.data(), Pa.data()}, jf, kf, gsr.data(), 1e-14, omega);
+          tev.jk_gradient(Pt.data(), {Pa.data(), Pb.data()}, jf, kf, gsu.data(), 1e-14, omega);
+          gr.assign(n3, 0.0);
+          gu.assign(n3, 0.0);
+          for (int s = 0; s < nsh; ++s)
+            for (int x = 0; x < 3; ++x) {
+              gr[3 * ao_atom[s] + x] += gsr[x * nsh + s];
+              gu[3 * ao_atom[s] + x] += gsu[x * nsh + s];
+            }
+        };
+        std::vector<double> grp, grm, gup, gum;
+        eval_g(+hh, grp, gup);
+        eval_g(-hh, grm, gum);
+        for (int r = 0; r < n3; ++r) {
+          const double hr_fd = (grp[r] - grm[r]) / (2.0 * hh);
+          const double hu_fd = (gup[r] - gum[r]) / (2.0 * hh);
+          ehr = std::max(ehr, std::abs(Hr[col * n3 + r] - hr_fd));
+          bhr = std::max(bhr, std::abs(hr_fd));
+          ehu = std::max(ehu, std::abs(Hu[col * n3 + r] - hu_fd));
+          bhu = std::max(bhu, std::abs(hu_fd));
+        }
+      }
+    std::printf(
+        "pure=%d omega=%.1f 4c deriv/hess rel errs: genK=%.2e Jg=%.2e Kg=%.2e Fr=%.2e Fu=%.2e "
+        "Hr=%.2e Hu=%.2e\n",
+        pure, omega, egk / bgk, ejg / bjg, ekg / bkg, efr / bfr, efu / bfu, ehr / bhr, ehu / bhu);
+    CHECK(efr / bfr < 1e-7);
+    CHECK(efu / bfu < 1e-7);
+    CHECK(ehr / bhr < 1e-7);
+    CHECK(ehu / bhu < 1e-7);
+  }
 }

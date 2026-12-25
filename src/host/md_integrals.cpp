@@ -296,6 +296,32 @@ void transform_4d_colmajor(int la, int lb, int lc, int ld, bool pa, bool pb, boo
     }
 }
 
+// Adjoint of transform_4d_colmajor: [nfa, nfb, nfc, nfd] column-major ->
+// [nca, ncb, ncc, ncd] row-major (((ca*ncb+cb)*ncc+cc)*ncd+cd).
+void transform_4d_adj(int la, int lb, int lc, int ld, bool pa, bool pb, bool pc, bool pd,
+                      const double *in, double *cart) {
+  const int nca = ncart_sh(la), ncb = ncart_sh(lb), ncc = ncart_sh(lc), ncd = ncart_sh(ld);
+  const int nfa = nbf_sh(la, pa), nfb = nbf_sh(lb, pb), nfc = nbf_sh(lc, pc), nfd = nbf_sh(ld, pd);
+  const int ncab = nca * ncb;
+  std::vector<double> t1(size_t(nca) * nfb * nfc * nfd);
+  for (int i = 0; i < nfb * nfc * nfd; ++i)
+    sph_adj(la, pa, in + size_t(i) * nfa, 1, t1.data() + size_t(i) * nca, 1);
+  std::vector<double> t2(size_t(nfc) * nfd * ncab);
+  for (int cd = 0; cd < nfc * nfd; ++cd)
+    for (int ca = 0; ca < nca; ++ca)
+      sph_adj(lb, pb, t1.data() + size_t(cd) * nfb * nca + ca, nca,
+              t2.data() + (size_t(cd) * nca + ca) * ncb, 1);
+  std::vector<double> t3(size_t(ncab) * nfd * ncc);
+  for (int ab = 0; ab < ncab; ++ab)
+    for (int fd = 0; fd < nfd; ++fd)
+      sph_adj(lc, pc, t2.data() + size_t(fd) * nfc * ncab + ab, ncab,
+              t3.data() + (size_t(ab) * nfd + fd) * ncc, 1);
+  for (int ab = 0; ab < ncab; ++ab)
+    for (int cc = 0; cc < ncc; ++cc)
+      sph_adj(ld, pd, t3.data() + size_t(ab) * nfd * ncc + cc, ncc,
+              cart + (size_t(ab) * ncc + cc) * ncd, 1);
+}
+
 struct BasisMeta {
   std::vector<int> first_bf;
   int nbf{0};
@@ -336,7 +362,8 @@ struct E1dDerivs {
 
   double e0(int i, int j, int t) const { return E0[(i * (max_e_lb + 1) + j) * NT_e0 + t]; }
 
-  void build(int la_, int lb_, int order, double a, double b, double pa, double pb) {
+  void build(int la_, int lb_, int order, double a, double b, double pa, double pb,
+             bool negate_odd = false) {
     la = la_;
     lb = lb_;
     max_e_lb = lb + order;
@@ -367,8 +394,363 @@ struct E1dDerivs {
                        (i > 0 && j > 0 ? i * j * e0(i - 1, j - 1, t) : 0.0);
           }
     }
+    if (negate_odd) {
+      for (int i = 0; i <= la; ++i)
+        for (int j = 0; j <= lb; ++j)
+          for (int t = 1; t < NT_e0; t += 2)
+            E0[(i * (max_e_lb + 1) + j) * NT_e0 + t] =
+                -E0[(i * (max_e_lb + 1) + j) * NT_e0 + t];
+      const int n12 = (la + 1) * (lb + 1);
+      if (order >= 1) {
+        for (int k = 0; k < n12; ++k)
+          for (int t = 1; t < NT; t += 2) {
+            EA1[k * NT + t] = -EA1[k * NT + t];
+            EB1[k * NT + t] = -EB1[k * NT + t];
+          }
+      }
+      if (order >= 2) {
+        for (int k = 0; k < n12; ++k)
+          for (int t = 1; t < NT; t += 2) {
+            EA2[k * NT + t] = -EA2[k * NT + t];
+            EB2[k * NT + t] = -EB2[k * NT + t];
+            EAB[k * NT + t] = -EAB[k * NT + t];
+          }
+      }
+    }
   }
 };
+
+// Reusable 4c ket contraction: accumulates (+=)
+//   W[t, u, v, cc*ncd + cd] += sum_{t',u',v'} ex_k[cx,dx,t'] ey_k[cy,dy,u'] ez_k[cz,dz,v']
+//                                             * R[t+t', u+u', v+v']
+// where (-1)^{t'+u'+v'} is already absorbed into ex_k, ey_k, ez_k.
+// ex_k, ey_k, ez_k have layout [(c*(ld+1)+d)*NT_k + t'].
+void contract_ket_4c(int lab_max, int lc, int ld, int L, int kx_ord, int ky_ord, int kz_ord,
+                     const double *ex_k, const double *ey_k, const double *ez_k, int NT_k,
+                     const double *R, int SR, double *kz_buf, double *ky_buf, double *W) {
+  const int SB = lab_max + 1;
+  const int SXY = L + 1;
+  const int ncc = ncart_sh(lc), ncd = ncart_sh(ld), ncd_tot = ncc * ncd;
+  const int ncd_1d = (lc + 1) * (ld + 1);
+  const int nyz_c = (lc + 1) * (lc + 2) / 2;
+  const int nyz_d = (ld + 1) * (ld + 2) / 2;
+  auto yz_c = [&](int y, int z) { return y * (2 * lc + 3 - y) / 2 + z; };
+  auto yz_d = [&](int y, int z) { return y * (2 * ld + 3 - y) / 2 + z; };
+  const auto &cpc = ctab().p[lc];
+  const auto &cpd = ctab().p[ld];
+  const int lcd_z = lc + ld + kz_ord;
+  const int lcd_y = lc + ld + ky_ord;
+
+  std::memset(kz_buf, 0, size_t(SXY) * SXY * SB * ncd_1d * sizeof(double));
+  for (int tx = 0; tx <= L; ++tx) {
+    for (int ty = 0; ty <= L - tx; ++ty) {
+      for (int v = 0; v <= lab_max; ++v) {
+        const int vp_hi = std::min({lcd_z, NT_k - 1, L - tx - ty - v});
+        if (vp_hi < 0)
+          continue;
+        double *dst = &kz_buf[((size_t(tx) * SXY + ty) * SB + v) * ncd_1d];
+        for (int cz = 0; cz <= lc; ++cz)
+          for (int dz = 0; dz <= ld; ++dz) {
+            const int cdz = cz * (ld + 1) + dz;
+            const double *ez_row = &ez_k[cdz * NT_k];
+            const int vm = std::min(cz + dz + kz_ord, vp_hi);
+            double s = 0.0;
+            for (int vp = 0; vp <= vm; ++vp)
+              s += ez_row[vp] * R[(tx * SR + ty) * SR + (v + vp)];
+            dst[cdz] = s;
+          }
+      }
+    }
+  }
+
+  std::memset(ky_buf, 0, size_t(SXY) * SB * SB * nyz_c * nyz_d * sizeof(double));
+  for (int tx = 0; tx <= L; ++tx) {
+    for (int u = 0; u <= lab_max; ++u) {
+      for (int v = 0; v <= lab_max - u; ++v) {
+        const int up_hi = std::min({lcd_y, NT_k - 1, L - tx - u - v});
+        if (up_hi < 0)
+          continue;
+        for (int cy = 0; cy <= lc; ++cy)
+          for (int dy = 0; dy <= ld; ++dy) {
+            const double *ey_row = &ey_k[(cy * (ld + 1) + dy) * NT_k];
+            const int um = std::min(cy + dy + ky_ord, up_hi);
+            for (int up = 0; up <= um; ++up) {
+              const double w_y = ey_row[up];
+              if (w_y == 0.0)
+                continue;
+              const double *src = &kz_buf[((size_t(tx) * SXY + (u + up)) * SB + v) * ncd_1d];
+              for (int cz = 0; cz <= lc - cy; ++cz) {
+                const int yc = yz_c(cy, cz);
+                for (int dz = 0; dz <= ld - dy; ++dz) {
+                  const int yd = yz_d(dy, dz);
+                  ky_buf[(((size_t(tx) * SB + u) * SB + v) * nyz_c + yc) * nyz_d + yd] +=
+                      w_y * src[cz * (ld + 1) + dz];
+                }
+              }
+            }
+          }
+      }
+    }
+  }
+
+  for (int t = 0; t <= lab_max; ++t) {
+    for (int u = 0; u <= lab_max - t; ++u) {
+      for (int v = 0; v <= lab_max - t - u; ++v) {
+        const int tp_hi = std::min(NT_k - 1, L - t - u - v);
+        if (tp_hi < 0)
+          continue;
+        double *dst = &W[((size_t(t) * SB + u) * SB + v) * ncd_tot];
+        for (int cc = 0; cc < ncc; ++cc) {
+          const int cx = cpc[cc].x, yc = yz_c(cpc[cc].y, cpc[cc].z);
+          for (int cd = 0; cd < ncd; ++cd) {
+            const int dx = cpd[cd].x, yd = yz_d(cpd[cd].y, cpd[cd].z);
+            const double *ex_row = &ex_k[(cx * (ld + 1) + dx) * NT_k];
+            const int tm = std::min(cx + dx + kx_ord, tp_hi);
+            double s = 0.0;
+            for (int tp = 0; tp <= tm; ++tp)
+              s += ex_row[tp] *
+                   ky_buf[(((size_t(t + tp) * SB + u) * SB + v) * nyz_c + yc) * nyz_d + yd];
+            dst[cc * ncd + cd] += s;
+          }
+        }
+      }
+    }
+  }
+}
+
+void contract_bra_3c(int la, int lb, int lb_max, int ncc, const double *ex, const double *ey,
+                     const double *ez, int ex_nt, int ex_nb, const double *W, double *out);
+
+// Compute 4c shell quartet first nuclear derivatives (d/dR_A, d/dR_B, d/dR_C) of (sa sb | sc sd).
+// Any of dA, dB, dC may be nullptr to skip computing that centre's derivative.
+// Each non-null output receives 3 * nfa * nfb * nfc * nfd doubles (x, y, z; each column-major).
+void eval_eri_quartet_grad(const Shell &sa, const Shell &sb, const Shell &sc, const Shell &sd,
+                           bool pure, double omega, double *dA, double *dB, double *dC) {
+  const int la = sa.l, lb = sb.l, lc = sc.l, ld = sd.l;
+  const int lab = la + lb, lcd = lc + ld, L = lab + lcd + 1;
+  const int nca = ncart_sh(la), ncb = ncart_sh(lb), ncc = ncart_sh(lc), ncd = ncart_sh(ld);
+  const int ncd_tot = ncc * ncd;
+  const int nfa = nbf_sh(la, pure), nfb = nbf_sh(lb, pure), nfc = nbf_sh(lc, pure),
+            nfd = nbf_sh(ld, pure);
+  const size_t nelem = size_t(nfa) * nfb * nfc * nfd;
+  if (dA)
+    std::memset(dA, 0, 3 * nelem * sizeof(double));
+  if (dB)
+    std::memset(dB, 0, 3 * nelem * sizeof(double));
+  if (dC)
+    std::memset(dC, 0, 3 * nelem * sizeof(double));
+  const bool need_bra = (dA != nullptr || dB != nullptr);
+  const bool need_c = (dC != nullptr);
+  if (!need_bra && !need_c)
+    return;
+
+  double AB2 = 0.0, CD2 = 0.0;
+  for (int d = 0; d < 3; ++d) {
+    const double dab = sa.center[d] - sb.center[d];
+    const double dcd = sc.center[d] - sd.center[d];
+    AB2 += dab * dab;
+    CD2 += dcd * dcd;
+  }
+
+  struct PrimPairD1 {
+    double p, pref, P[3];
+    E1dDerivs ex, ey, ez;
+    double e0[3][5 * 5 * 13];
+  };
+  auto build_pairs = [&](const Shell &s1, const Shell &s2, double R2, double scale_pref,
+                         int order, bool neg_odd) {
+    std::vector<PrimPairD1> out;
+    for (size_t i = 0; i < s1.exponents.size(); ++i)
+      for (size_t j = 0; j < s2.exponents.size(); ++j) {
+        const double a = s1.exponents[i], b = s2.exponents[j], p = a + b, ip = 1.0 / p;
+        const double mu = a * b * ip * R2;
+        if (mu > 42.0)
+          continue;
+        const double K = s1.coefficients[i] * s2.coefficients[j] * std::exp(-mu);
+        if (std::abs(K) < 1e-18)
+          continue;
+        PrimPairD1 pp;
+        pp.p = p;
+        pp.pref = scale_pref * ip * K;
+        double PA[3], PB[3];
+        for (int d = 0; d < 3; ++d) {
+          pp.P[d] = (a * s1.center[d] + b * s2.center[d]) * ip;
+          PA[d] = pp.P[d] - s1.center[d];
+          PB[d] = pp.P[d] - s2.center[d];
+        }
+        pp.ex.build(s1.l, s2.l, order, a, b, PA[0], PB[0], neg_odd);
+        pp.ey.build(s1.l, s2.l, order, a, b, PA[1], PB[1], neg_odd);
+        pp.ez.build(s1.l, s2.l, order, a, b, PA[2], PB[2], neg_odd);
+        const int NT = pp.ex.NT;
+        for (int ii = 0; ii <= s1.l; ++ii)
+          for (int jj = 0; jj <= s2.l; ++jj)
+            for (int t = 0; t < NT; ++t) {
+              const int idx = (ii * (s2.l + 1) + jj) * NT + t;
+              pp.e0[0][idx] = pp.ex.e0(ii, jj, t);
+              pp.e0[1][idx] = pp.ey.e0(ii, jj, t);
+              pp.e0[2][idx] = pp.ez.e0(ii, jj, t);
+            }
+        out.push_back(pp);
+      }
+    return out;
+  };
+
+  const auto bra = build_pairs(sa, sb, AB2, kTwoPi52, need_bra ? 1 : 0, false);
+  const auto ket = build_pairs(sc, sd, CD2, 1.0, need_c ? 1 : 0, true);
+  if (bra.empty() || ket.empty())
+    return;
+
+  const int SR = L + 1, SB1 = lab + 2, SB0 = lab + 1;
+  const int ncd_1d = (lc + 1) * (ld + 1);
+  const int nyz_c = (lc + 1) * (lc + 2) / 2;
+  const int nyz_d = (ld + 1) * (ld + 2) / 2;
+  const int SB_max = need_bra ? SB1 : SB0;
+  std::vector<double> R(size_t(SR) * SR * SR), Rscr(size_t(SR) * SR * SR);
+  std::vector<double> kz_buf(size_t(SR) * SR * SB_max * ncd_1d);
+  std::vector<double> ky_buf(size_t(SR) * SB_max * SB_max * nyz_c * nyz_d);
+  std::vector<double> W0(need_bra ? size_t(SB1) * SB1 * SB1 * ncd_tot : 0);
+  std::vector<double> WC[3];
+  if (need_c)
+    for (int x = 0; x < 3; ++x)
+      WC[x].resize(size_t(SB0) * SB0 * SB0 * ncd_tot);
+
+  const size_t ncart_tot = size_t(nca) * ncb * ncd_tot;
+  std::vector<double> cartA[3], cartB[3], cartC[3];
+  for (int x = 0; x < 3; ++x) {
+    if (dA)
+      cartA[x].assign(ncart_tot, 0.0);
+    if (dB)
+      cartB[x].assign(ncart_tot, 0.0);
+    if (dC)
+      cartC[x].assign(ncart_tot, 0.0);
+  }
+
+  for (const auto &bp : bra) {
+    if (need_bra)
+      std::fill(W0.begin(), W0.end(), 0.0);
+    if (need_c)
+      for (int x = 0; x < 3; ++x)
+        std::fill(WC[x].begin(), WC[x].end(), 0.0);
+
+    for (const auto &kp : ket) {
+      const double alpha = bp.p * kp.p / (bp.p + kp.p);
+      const double pref = bp.pref * kp.pref / std::sqrt(bp.p + kp.p);
+      hermite_r(L, alpha, pref, bp.P[0] - kp.P[0], bp.P[1] - kp.P[1], bp.P[2] - kp.P[2], omega,
+                R.data(), Rscr.data());
+      const int NTk = kp.ex.NT;
+      if (need_bra) {
+        contract_ket_4c(lab + 1, lc, ld, L, 0, 0, 0, kp.e0[0], kp.e0[1], kp.e0[2], NTk, R.data(),
+                        SR, kz_buf.data(), ky_buf.data(), W0.data());
+      }
+      if (need_c) {
+        contract_ket_4c(lab, lc, ld, L, 1, 0, 0, kp.ex.EA1, kp.e0[1], kp.e0[2], NTk, R.data(), SR,
+                        kz_buf.data(), ky_buf.data(), WC[0].data());
+        contract_ket_4c(lab, lc, ld, L, 0, 1, 0, kp.e0[0], kp.ey.EA1, kp.e0[2], NTk, R.data(), SR,
+                        kz_buf.data(), ky_buf.data(), WC[1].data());
+        contract_ket_4c(lab, lc, ld, L, 0, 0, 1, kp.e0[0], kp.e0[1], kp.ez.EA1, NTk, R.data(), SR,
+                        kz_buf.data(), ky_buf.data(), WC[2].data());
+      }
+    }
+
+    const int NTb = bp.ex.NT;
+    const double *a1[3] = {bp.ex.EA1, bp.ey.EA1, bp.ez.EA1};
+    const double *b1[3] = {bp.ex.EB1, bp.ey.EB1, bp.ez.EB1};
+    if (dA) {
+      for (int x = 0; x < 3; ++x) {
+        const double *e[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+        e[x] = a1[x];
+        contract_bra_3c(la, lb, lab + 1, ncd_tot, e[0], e[1], e[2], NTb, lb + 1, W0.data(),
+                        cartA[x].data());
+      }
+    }
+    if (dB) {
+      for (int x = 0; x < 3; ++x) {
+        const double *e[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+        e[x] = b1[x];
+        contract_bra_3c(la, lb, lab + 1, ncd_tot, e[0], e[1], e[2], NTb, lb + 1, W0.data(),
+                        cartB[x].data());
+      }
+    }
+    if (dC) {
+      for (int x = 0; x < 3; ++x)
+        contract_bra_3c(la, lb, lab, ncd_tot, bp.e0[0], bp.e0[1], bp.e0[2], NTb, lb + 1,
+                        WC[x].data(), cartC[x].data());
+    }
+  }
+
+  for (int x = 0; x < 3; ++x) {
+    if (dA)
+      transform_4d_colmajor(la, lb, lc, ld, pure, pure, pure, pure, cartA[x].data(),
+                            dA + x * nelem);
+    if (dB)
+      transform_4d_colmajor(la, lb, lc, ld, pure, pure, pure, pure, cartB[x].data(),
+                            dB + x * nelem);
+    if (dC)
+      transform_4d_colmajor(la, lb, lc, ld, pure, pure, pure, pure, cartC[x].data(),
+                            dC + x * nelem);
+  }
+}
+
+struct QuartetCentres {
+  int atoms[4];
+  int omit;
+  bool trivial{false};
+};
+
+inline QuartetCentres classify_quartet_centres(int a0, int a1, int a2, int a3) {
+  QuartetCentres qc{{a0, a1, a2, a3}, a0, false};
+  if (a0 == a1 && a0 == a2 && a0 == a3) {
+    qc.trivial = true;
+    return qc;
+  }
+  int best = 0;
+  for (int i = 0; i < 4; ++i) {
+    int cnt = 0;
+    for (int j = 0; j < 4; ++j)
+      cnt += (qc.atoms[j] == qc.atoms[i]);
+    if (cnt > best) {
+      best = cnt;
+      qc.omit = qc.atoms[i];
+    }
+  }
+  return qc;
+}
+
+// 8-fold symmetry permutation placing index `pos` (0..3) at slot 3 (ket-2).
+inline void place_at_3(int pos, int perm[4]) {
+  static constexpr int table[4][4] = {{2, 3, 1, 0}, {2, 3, 0, 1}, {0, 1, 3, 2}, {0, 1, 2, 3}};
+  for (int k = 0; k < 4; ++k)
+    perm[k] = table[pos][k];
+}
+
+// Compute shell-block max-abs norm of n x n matrix M (may be non-symmetric: takes max of both
+// blocks (p, q) and (q, p) if symmetrize_norm is true).
+std::vector<double> shell_block_norms(const std::vector<Shell> &ao, bool pure, const BasisMeta &bm,
+                                      const double *M, bool sym_norm = true) {
+  const int nsh = bm.nsh, n = bm.nbf;
+  std::vector<double> N(size_t(nsh) * nsh, 0.0);
+  if (!M)
+    return N;
+  for (int p = 0; p < nsh; ++p) {
+    const int np = nbf_sh(ao[p].l, pure), fp = bm.first_bf[p];
+    for (int q = 0; q < nsh; ++q) {
+      const int nq = nbf_sh(ao[q].l, pure), fq = bm.first_bf[q];
+      double mx = 0.0;
+      for (int j = 0; j < nq; ++j)
+        for (int i = 0; i < np; ++i)
+          mx = std::max(mx, std::abs(M[size_t(fq + j) * n + (fp + i)]));
+      N[size_t(q) * nsh + p] = mx;
+    }
+  }
+  if (sym_norm) {
+    for (int p = 0; p < nsh; ++p)
+      for (int q = 0; q < p; ++q) {
+        const double m = std::max(N[size_t(q) * nsh + p], N[size_t(p) * nsh + q]);
+        N[size_t(q) * nsh + p] = N[size_t(p) * nsh + q] = m;
+      }
+  }
+  return N;
+}
 
 // Contract R[tx, ty, tz] with single-centre ket Q (angular momentum lc, E1c[k][t'])
 // into W[(t * SB + u) * SB + v] for a given ket Cartesian component (kx, ky, kz),
@@ -1899,6 +2281,812 @@ void md_mixed_basis_jk(const std::vector<Shell> &ao, bool ao_pure, const std::ve
         }
       });
   Kokkos::fence();
+}
+
+// ---------------------------------------------------------------------------
+// 11. General (non-symmetric D) exchange: K(p, q) = sum_{r, s} (p r | q s) D(r, s)
+// ---------------------------------------------------------------------------
+void md_general_k(const std::vector<Shell> &ao, bool pure, const double *D, double *K,
+                  double threshold, double omega) {
+  const BasisMeta bm(ao, pure);
+  const size_t n = size_t(bm.nbf);
+  const int nsh = bm.nsh;
+  std::memset(K, 0, n * n * sizeof(double));
+  if (nsh == 0)
+    return;
+
+  std::vector<double> Qmat(size_t(nsh) * nsh);
+  md_schwarz(ao, pure, Qmat.data(), omega);
+  const auto Dnorm = shell_block_norms(ao, pure, bm, D, true);
+
+  struct Pair {
+    int p, q;
+    double Q;
+  };
+  std::vector<Pair> pairs;
+  for (int p = 0; p < nsh; ++p)
+    for (int q = 0; q <= p; ++q) {
+      const double qp = Qmat[size_t(q) * nsh + p];
+      if (qp >= threshold)
+        pairs.push_back({p, q, qp});
+    }
+
+  const int nthr = host_max_threads();
+  std::vector<std::vector<double>> K_loc(nthr, std::vector<double>(n * n, 0.0));
+
+  Kokkos::parallel_for(
+      "kint::md::general_k", HostDynPolicy(0, pairs.size()), [&](const size_t ij) {
+        const int tid = host_thread_id();
+        double *Kt = K_loc[tid].data();
+        const int p = pairs[ij].p, q = pairs[ij].q;
+        const double Qij = pairs[ij].Q;
+        const int np = nbf_sh(ao[p].l, pure), nq = nbf_sh(ao[q].l, pure);
+        const int fp = bm.first_bf[p], fq = bm.first_bf[q];
+        const bool pq = (p != q);
+        std::vector<double> buf;
+        for (size_t kl = 0; kl <= ij; ++kl) {
+          const int r = pairs[kl].p, s = pairs[kl].q;
+          const double dmax = std::max({Dnorm[size_t(r) * nsh + p], Dnorm[size_t(s) * nsh + p],
+                                        Dnorm[size_t(r) * nsh + q], Dnorm[size_t(s) * nsh + q]});
+          if (Qij * pairs[kl].Q * dmax < threshold)
+            continue;
+          const int nr = nbf_sh(ao[r].l, pure), ns = nbf_sh(ao[s].l, pure);
+          const int fr = bm.first_bf[r], fs = bm.first_bf[s];
+          const bool rs = (r != s);
+          const bool braket = !(p == r && q == s);
+          buf.resize(size_t(np) * nq * nr * ns);
+          eval_eri_quartet(ao[p], ao[q], ao[r], ao[s], pure, pure, pure, pure, omega, buf.data());
+          size_t idx = 0;
+          for (int i3 = 0; i3 < ns; ++i3) {
+            const size_t d = fs + i3;
+            for (int i2 = 0; i2 < nr; ++i2) {
+              const size_t c = fr + i2;
+              for (int i1 = 0; i1 < nq; ++i1) {
+                const size_t b = fq + i1;
+                for (int i0 = 0; i0 < np; ++i0, ++idx) {
+                  const double v = buf[idx];
+                  if (v == 0.0)
+                    continue;
+                  const size_t a = fp + i0;
+                  Kt[c * n + a] += v * D[d * n + b];
+                  if (pq)
+                    Kt[c * n + b] += v * D[d * n + a];
+                  if (rs)
+                    Kt[d * n + a] += v * D[c * n + b];
+                  if (pq && rs)
+                    Kt[d * n + b] += v * D[c * n + a];
+                  if (braket) {
+                    Kt[a * n + c] += v * D[b * n + d];
+                    if (rs)
+                      Kt[a * n + d] += v * D[b * n + c];
+                    if (pq)
+                      Kt[b * n + c] += v * D[a * n + d];
+                    if (pq && rs)
+                      Kt[b * n + d] += v * D[a * n + c];
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+  Kokkos::fence();
+  for (int t = 0; t < nthr; ++t)
+    for (size_t i = 0; i < n * n; ++i)
+      K[i] += K_loc[t][i];
+}
+
+// ---------------------------------------------------------------------------
+// 12. 4c JK gradient matrices:
+//   J_out[x](a, b)    = sum_{c, d} (d/dR_{a,x} a b | c d) D_j(c, d)
+//   K_out[m][x](a, c) = sum_{b, d} (d/dR_{a,x} a b | c d) D_k[m](b, d)
+// ---------------------------------------------------------------------------
+void md_jk_grad_matrices(const std::vector<Shell> &ao, bool pure, const double *D_j,
+                         const std::vector<const double *> &D_k, double *J_out,
+                         const std::vector<double *> &K_out, double threshold, double omega) {
+  const BasisMeta bm(ao, pure);
+  const size_t n = size_t(bm.nbf), nn = n * n;
+  const int nsh = bm.nsh;
+  const bool do_j = (D_j != nullptr && J_out != nullptr);
+  const size_t nk = K_out.size();
+  if (do_j)
+    std::memset(J_out, 0, 3 * nn * sizeof(double));
+  for (size_t m = 0; m < nk; ++m)
+    std::memset(K_out[m], 0, 3 * nn * sizeof(double));
+  if (nsh == 0 || (!do_j && nk == 0))
+    return;
+
+  std::vector<double> Qmat(size_t(nsh) * nsh);
+  md_schwarz(ao, pure, Qmat.data(), omega);
+  std::vector<double> Dnorm(size_t(nsh) * nsh, 0.0);
+  if (do_j) {
+    const auto nj = shell_block_norms(ao, pure, bm, D_j, true);
+    for (size_t i = 0; i < nj.size(); ++i)
+      Dnorm[i] = std::max(Dnorm[i], nj[i]);
+  }
+  for (size_t m = 0; m < nk; ++m) {
+    const auto nkm = shell_block_norms(ao, pure, bm, D_k[m], true);
+    for (size_t i = 0; i < nkm.size(); ++i)
+      Dnorm[i] = std::max(Dnorm[i], nkm[i]);
+  }
+  const double thr = std::min(threshold * 0.01, 1e-14);
+
+  struct Pair {
+    int p, q;
+    double Q;
+  };
+  std::vector<Pair> pairs;
+  for (int p = 0; p < nsh; ++p)
+    for (int q = 0; q <= p; ++q) {
+      const double qp = Qmat[size_t(q) * nsh + p];
+      if (qp >= thr)
+        pairs.push_back({p, q, qp});
+    }
+
+  const int nthr = host_max_threads();
+  std::vector<std::vector<double>> J_loc(do_j ? nthr : 0, std::vector<double>(3 * nn, 0.0));
+  std::vector<std::vector<std::vector<double>>> K_loc(
+      nk, std::vector<std::vector<double>>(nthr, std::vector<double>(3 * nn, 0.0)));
+
+  Kokkos::parallel_for(
+      "kint::md::jk_grad_mats", HostDynPolicy(0, pairs.size()), [&](const size_t ij) {
+        const int tid = host_thread_id();
+        double *Jt = do_j ? J_loc[tid].data() : nullptr;
+        const int p = pairs[ij].p, q = pairs[ij].q;
+        const double Qij = pairs[ij].Q;
+        const int np = nbf_sh(ao[p].l, pure), nq = nbf_sh(ao[q].l, pure);
+        const int fp = bm.first_bf[p], fq = bm.first_bf[q];
+        const bool pq = (p != q);
+        std::vector<double> dA, dB, dC;
+        for (size_t kl = 0; kl <= ij; ++kl) {
+          const int r = pairs[kl].p, s = pairs[kl].q;
+          const double dmax = std::max({Dnorm[size_t(q) * nsh + p], Dnorm[size_t(s) * nsh + r],
+                                        Dnorm[size_t(r) * nsh + p], Dnorm[size_t(s) * nsh + p],
+                                        Dnorm[size_t(r) * nsh + q], Dnorm[size_t(s) * nsh + q]});
+          if (Qij * pairs[kl].Q * dmax < thr)
+            continue;
+          const int nr = nbf_sh(ao[r].l, pure), ns = nbf_sh(ao[s].l, pure);
+          const int fr = bm.first_bf[r], fs = bm.first_bf[s];
+          const bool rs = (r != s);
+          const bool braket = !(p == r && q == s);
+          const size_t nelem = size_t(np) * nq * nr * ns;
+          dA.resize(3 * nelem);
+          dB.resize(pq ? 3 * nelem : 0);
+          dC.resize(braket ? 3 * nelem : 0);
+          eval_eri_quartet_grad(ao[p], ao[q], ao[r], ao[s], pure, omega, dA.data(),
+                                pq ? dB.data() : nullptr, braket ? dC.data() : nullptr);
+          const double s_rs = rs ? 2.0 : 1.0;
+          const double s_pq = pq ? 2.0 : 1.0;
+          for (int x = 0; x < 3; ++x) {
+            const double *ax = dA.data() + x * nelem;
+            const double *bx = pq ? (dB.data() + x * nelem) : nullptr;
+            const double *cx = braket ? (dC.data() + x * nelem) : nullptr;
+            double *Jx = do_j ? (Jt + x * nn) : nullptr;
+            size_t idx = 0;
+            for (int i3 = 0; i3 < ns; ++i3) {
+              const size_t d = fs + i3;
+              for (int i2 = 0; i2 < nr; ++i2) {
+                const size_t c = fr + i2;
+                for (int i1 = 0; i1 < nq; ++i1) {
+                  const size_t b = fq + i1;
+                  for (int i0 = 0; i0 < np; ++i0, ++idx) {
+                    const size_t a = fp + i0;
+                    const double va = ax[idx];
+                    const double vb =
+                        pq ? bx[idx] : ax[(((size_t(i3) * nr + i2) * np + i0) * np) + i1];
+                    const double vc = braket ? cx[idx] : 0.0;
+                    const double vd = (braket && rs) ? -(va + vb + vc) : 0.0;
+                    if (do_j) {
+                      const double dcd = s_rs * D_j[d * n + c];
+                      Jx[b * n + a] += va * dcd;
+                      if (pq)
+                        Jx[a * n + b] += vb * dcd;
+                      if (braket) {
+                        const double dab = s_pq * D_j[b * n + a];
+                        Jx[d * n + c] += vc * dab;
+                        if (rs)
+                          Jx[c * n + d] += vd * dab;
+                      }
+                    }
+                    for (size_t m = 0; m < nk; ++m) {
+                      const double *Dm = D_k[m];
+                      double *Kx = K_loc[m][tid].data() + x * nn;
+                      Kx[c * n + a] += va * Dm[d * n + b];
+                      if (pq)
+                        Kx[c * n + b] += vb * Dm[d * n + a];
+                      if (rs)
+                        Kx[d * n + a] += va * Dm[c * n + b];
+                      if (pq && rs)
+                        Kx[d * n + b] += vb * Dm[c * n + a];
+                      if (braket) {
+                        Kx[a * n + c] += vc * Dm[b * n + d];
+                        if (rs)
+                          Kx[a * n + d] += vd * Dm[b * n + c];
+                        if (pq)
+                          Kx[b * n + c] += vc * Dm[a * n + d];
+                        if (pq && rs)
+                          Kx[b * n + d] += vd * Dm[a * n + c];
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+  Kokkos::fence();
+  if (do_j) {
+    for (int t = 0; t < nthr; ++t)
+      for (size_t i = 0; i < 3 * nn; ++i)
+        J_out[i] += J_loc[t][i];
+  }
+  for (size_t m = 0; m < nk; ++m)
+    for (int t = 0; t < nthr; ++t)
+      for (size_t i = 0; i < 3 * nn; ++i)
+        K_out[m][i] += K_loc[m][t][i];
+}
+
+// ---------------------------------------------------------------------------
+// 13. Exact 4c skeleton Fock derivatives F^X [n, n, 3*natom] (R & U)
+// ---------------------------------------------------------------------------
+void md_jk_derivative_fock(const std::vector<Shell> &ao, bool pure, const double *Pt,
+                           const double *Pa, const double *Pb, double jf, double kf,
+                           const std::vector<int> &shell_atom, int natom, double *F_a, double *F_b,
+                           double threshold, double omega) {
+  const BasisMeta bm(ao, pure);
+  const size_t n = size_t(bm.nbf), nn = n * n;
+  const int nsh = bm.nsh, n3 = 3 * natom;
+  const bool unrestricted = (Pb != nullptr && F_b != nullptr);
+  const int nspin = unrestricted ? 2 : 1;
+  const double *Pspin[2] = {Pa, Pb};
+  const bool do_k = (kf != 0.0);
+  std::memset(F_a, 0, nn * size_t(n3) * sizeof(double));
+  if (unrestricted)
+    std::memset(F_b, 0, nn * size_t(n3) * sizeof(double));
+  if (nsh == 0 || natom == 0)
+    return;
+
+  std::vector<double> Qmat(size_t(nsh) * nsh);
+  md_schwarz(ao, pure, Qmat.data(), omega);
+  const auto Nt = shell_block_norms(ao, pure, bm, Pt, true);
+  auto Ns = shell_block_norms(ao, pure, bm, Pa, true);
+  if (unrestricted) {
+    const auto Nsb = shell_block_norms(ao, pure, bm, Pb, true);
+    for (size_t i = 0; i < Ns.size(); ++i)
+      Ns[i] = std::max(Ns[i], Nsb[i]);
+  }
+  const double thr = std::min(threshold * 0.01, 1e-14);
+
+  struct Pair {
+    int p, q;
+    double Q;
+  };
+  std::vector<Pair> pairs;
+  for (int p = 0; p < nsh; ++p)
+    for (int q = 0; q <= p; ++q)
+      pairs.push_back({p, q, Qmat[size_t(q) * nsh + p]});
+
+  const int nthr = host_max_threads();
+  std::vector<std::vector<double>> Fa_loc(nthr, std::vector<double>(nn * size_t(n3), 0.0));
+  std::vector<std::vector<double>> Fb_loc(unrestricted ? nthr : 0,
+                                          std::vector<double>(nn * size_t(n3), 0.0));
+
+  Kokkos::parallel_for(
+      "kint::md::jk_deriv_fock", HostDynPolicy(0, pairs.size()), [&](const size_t ij) {
+        const int tid = host_thread_id();
+        double *F_loc[2] = {Fa_loc[tid].data(), unrestricted ? Fb_loc[tid].data() : nullptr};
+        const int p = pairs[ij].p, q = pairs[ij].q;
+        const double Qij = pairs[ij].Q;
+        std::vector<double> dA, dB, dC, Tbuf;
+        for (size_t kl = 0; kl <= ij; ++kl) {
+          const int r = pairs[kl].p, s = pairs[kl].q;
+          const auto qc =
+              classify_quartet_centres(shell_atom[p], shell_atom[q], shell_atom[r], shell_atom[s]);
+          if (qc.trivial)
+            continue;
+          double bound = std::abs(jf) * std::max(Nt[size_t(q) * nsh + p], Nt[size_t(s) * nsh + r]);
+          if (do_k)
+            bound = std::max(
+                bound, std::abs(kf) * std::max({Ns[size_t(r) * nsh + p], Ns[size_t(s) * nsh + q],
+                                                Ns[size_t(s) * nsh + p], Ns[size_t(r) * nsh + q]}));
+          if (bound * Qij * pairs[kl].Q < thr)
+            continue;
+
+          // Permute quartet so a shell on qc.omit sits at position 3
+          const int sh_raw[4] = {p, q, r, s};
+          int omit_pos = 3;
+          for (int c = 0; c < 4; ++c)
+            if (qc.atoms[c] == qc.omit) {
+              omit_pos = c;
+              break;
+            }
+          int perm[4];
+          place_at_3(omit_pos, perm);
+          const int s0 = sh_raw[perm[0]], s1 = sh_raw[perm[1]], s2 = sh_raw[perm[2]],
+                    s3 = sh_raw[perm[3]];
+          const int at[4] = {shell_atom[s0], shell_atom[s1], shell_atom[s2], shell_atom[s3]};
+          const bool need[3] = {at[0] != qc.omit, at[1] != qc.omit, at[2] != qc.omit};
+          const int n0 = nbf_sh(ao[s0].l, pure), n1 = nbf_sh(ao[s1].l, pure),
+                    n2 = nbf_sh(ao[s2].l, pure), n3sh = nbf_sh(ao[s3].l, pure);
+          const int f0 = bm.first_bf[s0], f1 = bm.first_bf[s1], f2 = bm.first_bf[s2],
+                    f3 = bm.first_bf[s3];
+          const size_t nelem = size_t(n0) * n1 * n2 * n3sh;
+
+          dA.resize(need[0] ? 3 * nelem : 0);
+          dB.resize(need[1] ? 3 * nelem : 0);
+          dC.resize(need[2] ? 3 * nelem : 0);
+          eval_eri_quartet_grad(ao[s0], ao[s1], ao[s2], ao[s3], pure, omega,
+                                need[0] ? dA.data() : nullptr, need[1] ? dB.data() : nullptr,
+                                need[2] ? dC.data() : nullptr);
+          const double *dptr[3] = {need[0] ? dA.data() : nullptr, need[1] ? dB.data() : nullptr,
+                                   need[2] ? dC.data() : nullptr};
+
+          const double deg =
+              ((p == q) ? 1.0 : 2.0) * ((r == s) ? 1.0 : 2.0) * ((ij == kl) ? 1.0 : 2.0);
+          int distinct[4], ndistinct = 0;
+          for (int c = 0; c < 4; ++c) {
+            bool seen = false;
+            for (int k = 0; k < ndistinct; ++k)
+              seen |= (distinct[k] == at[c]);
+            if (!seen)
+              distinct[ndistinct++] = at[c];
+          }
+          Tbuf.resize(3 * nelem);
+          for (int k = 0; k < ndistinct; ++k) {
+            const int A = distinct[k];
+            std::fill(Tbuf.begin(), Tbuf.end(), 0.0);
+            for (int c = 0; c < 3; ++c) {
+              if (!need[c])
+                continue;
+              const double sign = (A == qc.omit) ? -1.0 : ((at[c] == A) ? 1.0 : 0.0);
+              if (sign == 0.0)
+                continue;
+              for (size_t idx = 0; idx < 3 * nelem; ++idx)
+                Tbuf[idx] += sign * dptr[c][idx];
+            }
+            for (int x = 0; x < 3; ++x) {
+              const double *Tx = Tbuf.data() + x * nelem;
+              const size_t col_off = size_t(3 * A + x) * nn;
+              for (int sp = 0; sp < nspin; ++sp) {
+                double *F = F_loc[sp] + col_off;
+                const double *Ps = Pspin[sp];
+                size_t idx = 0;
+                for (int i3 = 0; i3 < n3sh; ++i3) {
+                  const size_t si = f3 + i3;
+                  for (int i2 = 0; i2 < n2; ++i2) {
+                    const size_t la = f2 + i2;
+                    for (int i1 = 0; i1 < n1; ++i1) {
+                      const size_t nu = f1 + i1;
+                      for (int i0 = 0; i0 < n0; ++i0, ++idx) {
+                        const double v = Tx[idx] * deg;
+                        if (v == 0.0)
+                          continue;
+                        const size_t mu = f0 + i0;
+                        F[nu * n + mu] += jf * Pt[si * n + la] * v;
+                        F[si * n + la] += jf * Pt[nu * n + mu] * v;
+                        if (do_k) {
+                          const double ck = 0.5 * kf * v;
+                          F[la * n + mu] -= ck * Ps[si * n + nu];
+                          F[si * n + nu] -= ck * Ps[la * n + mu];
+                          F[si * n + mu] -= ck * Ps[la * n + nu];
+                          F[la * n + nu] -= ck * Ps[si * n + mu];
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+  Kokkos::fence();
+
+  auto reduce_and_sym = [&](const std::vector<std::vector<double>> &loc, double *out) {
+    for (int t = 0; t < nthr; ++t)
+      for (size_t i = 0; i < nn * size_t(n3); ++i)
+        out[i] += loc[t][i];
+    for (int k = 0; k < n3; ++k) {
+      double *Fk = out + size_t(k) * nn;
+      for (size_t j = 0; j < n; ++j) {
+        Fk[j * n + j] *= 0.5;
+        for (size_t i = j + 1; i < n; ++i) {
+          const double s = 0.25 * (Fk[j * n + i] + Fk[i * n + j]);
+          Fk[j * n + i] = s;
+          Fk[i * n + j] = s;
+        }
+      }
+    }
+  };
+  reduce_and_sym(Fa_loc, F_a);
+  if (unrestricted)
+    reduce_and_sym(Fb_loc, F_b);
+}
+
+// ---------------------------------------------------------------------------
+// 14. Exact 4c skeleton Hessian H [3*natom, 3*natom] (R & U)
+// ---------------------------------------------------------------------------
+void md_jk_hessian(const std::vector<Shell> &ao, bool pure, const double *Pt, const double *Pa,
+                   const double *Pb, double jf, double kf, const std::vector<int> &shell_atom,
+                   int natom, double *H, double threshold, double omega) {
+  const BasisMeta bm(ao, pure);
+  const size_t n = size_t(bm.nbf);
+  const int nsh = bm.nsh, n3 = 3 * natom;
+  const bool unrestricted = (Pb != nullptr);
+  const bool do_k = (kf != 0.0);
+  std::memset(H, 0, size_t(n3) * n3 * sizeof(double));
+  if (nsh == 0 || natom == 0)
+    return;
+
+  std::vector<double> Qmat(size_t(nsh) * nsh);
+  md_schwarz(ao, pure, Qmat.data(), omega);
+  const auto Nt = shell_block_norms(ao, pure, bm, Pt, true);
+  auto Ns = shell_block_norms(ao, pure, bm, Pa, true);
+  if (unrestricted) {
+    const auto Nsb = shell_block_norms(ao, pure, bm, Pb, true);
+    for (size_t i = 0; i < Ns.size(); ++i)
+      Ns[i] = std::max(Ns[i], Nsb[i]);
+  }
+  const double thr = std::min(threshold * 0.01, 1e-14);
+
+  struct Pair {
+    int p, q;
+    double Q;
+  };
+  std::vector<Pair> pairs;
+  for (int p = 0; p < nsh; ++p)
+    for (int q = 0; q <= p; ++q)
+      pairs.push_back({p, q, Qmat[size_t(q) * nsh + p]});
+
+  const int nthr = host_max_threads();
+  std::vector<std::vector<double>> H_loc(nthr, std::vector<double>(size_t(n3) * n3, 0.0));
+
+  struct PrimPairD2 {
+    double p, pref, P[3];
+    E1dDerivs ex, ey, ez;
+    double e0[3][5 * 5 * 13];
+  };
+  auto build_pairs = [](const Shell &s1, const Shell &s2, double R2, double scale_pref, int order,
+                        bool neg_odd) {
+    std::vector<PrimPairD2> out;
+    for (size_t i = 0; i < s1.exponents.size(); ++i)
+      for (size_t j = 0; j < s2.exponents.size(); ++j) {
+        const double a = s1.exponents[i], b = s2.exponents[j], p = a + b, ip = 1.0 / p;
+        const double mu = a * b * ip * R2;
+        if (mu > 42.0)
+          continue;
+        const double K = s1.coefficients[i] * s2.coefficients[j] * std::exp(-mu);
+        if (std::abs(K) < 1e-18)
+          continue;
+        PrimPairD2 pp;
+        pp.p = p;
+        pp.pref = scale_pref * ip * K;
+        double PA[3], PB[3];
+        for (int d = 0; d < 3; ++d) {
+          pp.P[d] = (a * s1.center[d] + b * s2.center[d]) * ip;
+          PA[d] = pp.P[d] - s1.center[d];
+          PB[d] = pp.P[d] - s2.center[d];
+        }
+        pp.ex.build(s1.l, s2.l, order, a, b, PA[0], PB[0], neg_odd);
+        pp.ey.build(s1.l, s2.l, order, a, b, PA[1], PB[1], neg_odd);
+        pp.ez.build(s1.l, s2.l, order, a, b, PA[2], PB[2], neg_odd);
+        const int NT = pp.ex.NT;
+        for (int ii = 0; ii <= s1.l; ++ii)
+          for (int jj = 0; jj <= s2.l; ++jj)
+            for (int t = 0; t < NT; ++t) {
+              const int idx = (ii * (s2.l + 1) + jj) * NT + t;
+              pp.e0[0][idx] = pp.ex.e0(ii, jj, t);
+              pp.e0[1][idx] = pp.ey.e0(ii, jj, t);
+              pp.e0[2][idx] = pp.ez.e0(ii, jj, t);
+            }
+        out.push_back(pp);
+      }
+    return out;
+  };
+
+  Kokkos::parallel_for(
+      "kint::md::jk_hessian", HostDynPolicy(0, pairs.size()), [&](const size_t ij) {
+        const int tid = host_thread_id();
+        double *Ht = H_loc[tid].data();
+        const int p = pairs[ij].p, q = pairs[ij].q;
+        const double Qij = pairs[ij].Q;
+        for (size_t kl = 0; kl <= ij; ++kl) {
+          const int r = pairs[kl].p, s = pairs[kl].q;
+          const auto qc =
+              classify_quartet_centres(shell_atom[p], shell_atom[q], shell_atom[r], shell_atom[s]);
+          if (qc.trivial)
+            continue;
+          double bound = 0.0;
+          if (jf != 0.0)
+            bound = std::abs(jf) * Nt[size_t(q) * nsh + p] * Nt[size_t(s) * nsh + r];
+          if (do_k)
+            bound = std::max(
+                bound, std::abs(kf) * std::max(Ns[size_t(r) * nsh + p] * Ns[size_t(s) * nsh + q],
+                                               Ns[size_t(s) * nsh + p] * Ns[size_t(r) * nsh + q]));
+          if (bound * Qij * pairs[kl].Q < thr)
+            continue;
+
+          // Permute quartet so a shell on qc.omit sits at position 3
+          const int sh_raw[4] = {p, q, r, s};
+          int omit_pos = 3;
+          for (int c = 0; c < 4; ++c)
+            if (qc.atoms[c] == qc.omit) {
+              omit_pos = c;
+              break;
+            }
+          int perm[4];
+          place_at_3(omit_pos, perm);
+          const int s0 = sh_raw[perm[0]], s1 = sh_raw[perm[1]], s2 = sh_raw[perm[2]],
+                    s3 = sh_raw[perm[3]];
+          const auto &shA = ao[s0], &shB = ao[s1], &shC = ao[s2], &shD = ao[s3];
+          const int at[4] = {shell_atom[s0], shell_atom[s1], shell_atom[s2], shell_atom[s3]};
+          const bool need0 = (at[0] != qc.omit);
+          const bool need1 = (at[1] != qc.omit);
+          const bool need2 = (at[2] != qc.omit);
+          const bool need_bra = (need0 || need1);
+
+          const int la = shA.l, lb = shB.l, lc = shC.l, ld = shD.l;
+          const int nfa = nbf_sh(la, pure), nfb = nbf_sh(lb, pure), nfc = nbf_sh(lc, pure),
+                    nfd = nbf_sh(ld, pure);
+          const int nca = ncart_sh(la), ncb = ncart_sh(lb), ncc = ncart_sh(lc), ncd = ncart_sh(ld);
+          const int ncd_tot = ncc * ncd;
+          const int f0 = bm.first_bf[s0], f1 = bm.first_bf[s1], f2 = bm.first_bf[s2],
+                    f3 = bm.first_bf[s3];
+
+          // Build Gamma in spherical basis and adjoint-transform to Cartesian once
+          const double deg =
+              ((p == q) ? 1.0 : 2.0) * ((r == s) ? 1.0 : 2.0) * ((ij == kl) ? 1.0 : 2.0);
+          const double cj = 0.5 * jf * deg, ck = 0.25 * kf * deg;
+          std::vector<double> G_sph(size_t(nfa) * nfb * nfc * nfd);
+          size_t idx = 0;
+          for (int d = 0; d < nfd; ++d) {
+            const size_t si = f3 + d;
+            for (int c = 0; c < nfc; ++c) {
+              const size_t la_i = f2 + c;
+              for (int b = 0; b < nfb; ++b) {
+                const size_t nu = f1 + b;
+                for (int a = 0; a < nfa; ++a, ++idx) {
+                  const size_t mu = f0 + a;
+                  double g = cj * Pt[nu * n + mu] * Pt[si * n + la_i];
+                  if (do_k) {
+                    double xv = Pa[la_i * n + mu] * Pa[si * n + nu] +
+                                Pa[si * n + mu] * Pa[la_i * n + nu];
+                    if (unrestricted)
+                      xv += Pb[la_i * n + mu] * Pb[si * n + nu] +
+                            Pb[si * n + mu] * Pb[la_i * n + nu];
+                    else
+                      xv *= 2.0;
+                    g -= ck * xv;
+                  }
+                  G_sph[idx] = g;
+                }
+              }
+            }
+          }
+          std::vector<double> G_cart(size_t(nca) * ncb * ncd_tot);
+          transform_4d_adj(la, lb, lc, ld, pure, pure, pure, pure, G_sph.data(), G_cart.data());
+
+          double AB2 = 0.0, CD2 = 0.0;
+          for (int d = 0; d < 3; ++d) {
+            const double dab = shA.center[d] - shB.center[d];
+            const double dcd = shC.center[d] - shD.center[d];
+            AB2 += dab * dab;
+            CD2 += dcd * dcd;
+          }
+          const auto bra = build_pairs(shA, shB, AB2, kTwoPi52, need_bra ? 2 : 0, false);
+          const auto ket = build_pairs(shC, shD, CD2, 1.0, need2 ? 2 : 0, true);
+          if (bra.empty() || ket.empty())
+            continue;
+
+          const int lab = la + lb, lcd = lc + ld, L = lab + lcd + 2;
+          const int SR = L + 1;
+          const int SB2 = lab + 3, SB1 = lab + 2, SB0 = lab + 1;
+          const int SB_max = need_bra ? SB2 : SB0;
+          const int ncd_1d = (lc + 1) * (ld + 1);
+          const int nyz_c = (lc + 1) * (lc + 2) / 2;
+          const int nyz_d = (ld + 1) * (ld + 2) / 2;
+
+          std::vector<double> R(size_t(SR) * SR * SR), Rscr(size_t(SR) * SR * SR);
+          std::vector<double> kz_buf(size_t(SR) * SR * SB_max * ncd_1d);
+          std::vector<double> ky_buf(size_t(SR) * SB_max * SB_max * nyz_c * nyz_d);
+          std::vector<double> W0(need_bra ? size_t(SB2) * SB2 * SB2 * ncd_tot : 0);
+          std::vector<double> WC1[3], WC2[6];
+          if (need2 && need_bra)
+            for (int x = 0; x < 3; ++x)
+              WC1[x].resize(size_t(SB1) * SB1 * SB1 * ncd_tot);
+          if (need2)
+            for (int k = 0; k < 6; ++k)
+              WC2[k].resize(size_t(SB0) * SB0 * SB0 * ncd_tot);
+          std::vector<double> tmp_c(size_t(nca) * ncb * ncd_tot);
+
+          auto eval_dot = [&](int lab_m, const double *ex, const double *ey, const double *ez,
+                              int NTb, const double *W) {
+            std::fill(tmp_c.begin(), tmp_c.end(), 0.0);
+            contract_bra_3c(la, lb, lab_m, ncd_tot, ex, ey, ez, NTb, lb + 1, W, tmp_c.data());
+            double acc = 0.0;
+            for (size_t k = 0; k < tmp_c.size(); ++k)
+              acc += G_cart[k] * tmp_c[k];
+            return acc;
+          };
+
+          // 3x3 Hessian blocks among {0, 1, 2}
+          double B[3][3][3][3] = {};
+          // Symmetric index map for WC2: (0,0)->0, (1,1)->1, (2,2)->2, (0,1)->3, (0,2)->4, (1,2)->5
+          static constexpr int sym_map[3][3] = {{0, 3, 4}, {3, 1, 5}, {4, 5, 2}};
+
+          for (const auto &bp : bra) {
+            if (need_bra)
+              std::fill(W0.begin(), W0.end(), 0.0);
+            if (need2 && need_bra)
+              for (int x = 0; x < 3; ++x)
+                std::fill(WC1[x].begin(), WC1[x].end(), 0.0);
+            if (need2)
+              for (int k = 0; k < 6; ++k)
+                std::fill(WC2[k].begin(), WC2[k].end(), 0.0);
+
+            for (const auto &kp : ket) {
+              const double alpha = bp.p * kp.p / (bp.p + kp.p);
+              const double pref = bp.pref * kp.pref / std::sqrt(bp.p + kp.p);
+              hermite_r(L, alpha, pref, bp.P[0] - kp.P[0], bp.P[1] - kp.P[1], bp.P[2] - kp.P[2],
+                        omega, R.data(), Rscr.data());
+              const int NTk = kp.ex.NT;
+              if (need_bra) {
+                contract_ket_4c(lab + 2, lc, ld, L, 0, 0, 0, kp.e0[0], kp.e0[1], kp.e0[2], NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), W0.data());
+              }
+              if (need2 && need_bra) {
+                contract_ket_4c(lab + 1, lc, ld, L, 1, 0, 0, kp.ex.EA1, kp.e0[1], kp.e0[2], NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC1[0].data());
+                contract_ket_4c(lab + 1, lc, ld, L, 0, 1, 0, kp.e0[0], kp.ey.EA1, kp.e0[2], NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC1[1].data());
+                contract_ket_4c(lab + 1, lc, ld, L, 0, 0, 1, kp.e0[0], kp.e0[1], kp.ez.EA1, NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC1[2].data());
+              }
+              if (need2) {
+                contract_ket_4c(lab, lc, ld, L, 2, 0, 0, kp.ex.EA2, kp.e0[1], kp.e0[2], NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC2[0].data());
+                contract_ket_4c(lab, lc, ld, L, 0, 2, 0, kp.e0[0], kp.ey.EA2, kp.e0[2], NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC2[1].data());
+                contract_ket_4c(lab, lc, ld, L, 0, 0, 2, kp.e0[0], kp.e0[1], kp.ez.EA2, NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC2[2].data());
+                contract_ket_4c(lab, lc, ld, L, 1, 1, 0, kp.ex.EA1, kp.ey.EA1, kp.e0[2], NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC2[3].data());
+                contract_ket_4c(lab, lc, ld, L, 1, 0, 1, kp.ex.EA1, kp.e0[1], kp.ez.EA1, NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC2[4].data());
+                contract_ket_4c(lab, lc, ld, L, 0, 1, 1, kp.e0[0], kp.ey.EA1, kp.ez.EA1, NTk,
+                                R.data(), SR, kz_buf.data(), ky_buf.data(), WC2[5].data());
+              }
+            }
+
+            const int NTb = bp.ex.NT;
+            const double *a1[3] = {bp.ex.EA1, bp.ey.EA1, bp.ez.EA1};
+            const double *b1[3] = {bp.ex.EB1, bp.ey.EB1, bp.ez.EB1};
+            const double *a2[3] = {bp.ex.EA2, bp.ey.EA2, bp.ez.EA2};
+            const double *b2[3] = {bp.ex.EB2, bp.ey.EB2, bp.ez.EB2};
+            const double *ab[3] = {bp.ex.EAB, bp.ey.EAB, bp.ez.EAB};
+
+            if (need0) {
+              for (int x = 0; x < 3; ++x) {
+                const double *e[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                e[x] = a2[x];
+                B[0][0][x][x] += eval_dot(lab + 2, e[0], e[1], e[2], NTb, W0.data());
+                for (int y = x + 1; y < 3; ++y) {
+                  const double *exy[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                  exy[x] = a1[x];
+                  exy[y] = a1[y];
+                  const double v = eval_dot(lab + 2, exy[0], exy[1], exy[2], NTb, W0.data());
+                  B[0][0][x][y] += v;
+                  B[0][0][y][x] += v;
+                }
+              }
+            }
+            if (need1) {
+              for (int x = 0; x < 3; ++x) {
+                const double *e[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                e[x] = b2[x];
+                B[1][1][x][x] += eval_dot(lab + 2, e[0], e[1], e[2], NTb, W0.data());
+                for (int y = x + 1; y < 3; ++y) {
+                  const double *exy[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                  exy[x] = b1[x];
+                  exy[y] = b1[y];
+                  const double v = eval_dot(lab + 2, exy[0], exy[1], exy[2], NTb, W0.data());
+                  B[1][1][x][y] += v;
+                  B[1][1][y][x] += v;
+                }
+              }
+            }
+            if (need0 && need1) {
+              for (int x = 0; x < 3; ++x) {
+                const double *e[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                e[x] = ab[x];
+                const double v = eval_dot(lab + 2, e[0], e[1], e[2], NTb, W0.data());
+                B[0][1][x][x] += v;
+                B[1][0][x][x] += v;
+                for (int y = x + 1; y < 3; ++y) {
+                  const double *exy[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                  exy[x] = a1[x];
+                  exy[y] = b1[y];
+                  const double vxy = eval_dot(lab + 2, exy[0], exy[1], exy[2], NTb, W0.data());
+                  B[0][1][x][y] += vxy;
+                  B[1][0][y][x] += vxy;
+                  const double *eyx[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                  eyx[y] = a1[y];
+                  eyx[x] = b1[x];
+                  const double vyx = eval_dot(lab + 2, eyx[0], eyx[1], eyx[2], NTb, W0.data());
+                  B[0][1][y][x] += vyx;
+                  B[1][0][x][y] += vyx;
+                }
+              }
+            }
+            if (need0 && need2) {
+              for (int x = 0; x < 3; ++x) {
+                const double *e[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                e[x] = a1[x];
+                for (int y = 0; y < 3; ++y) {
+                  const double v = eval_dot(lab + 1, e[0], e[1], e[2], NTb, WC1[y].data());
+                  B[0][2][x][y] += v;
+                  B[2][0][y][x] += v;
+                }
+              }
+            }
+            if (need1 && need2) {
+              for (int x = 0; x < 3; ++x) {
+                const double *e[3] = {bp.e0[0], bp.e0[1], bp.e0[2]};
+                e[x] = b1[x];
+                for (int y = 0; y < 3; ++y) {
+                  const double v = eval_dot(lab + 1, e[0], e[1], e[2], NTb, WC1[y].data());
+                  B[1][2][x][y] += v;
+                  B[2][1][y][x] += v;
+                }
+              }
+            }
+            if (need2) {
+              for (int x = 0; x < 3; ++x)
+                for (int y = x; y < 3; ++y) {
+                  const double v = eval_dot(lab, bp.e0[0], bp.e0[1], bp.e0[2], NTb,
+                                            WC2[sym_map[x][y]].data());
+                  B[2][2][x][y] += v;
+                  if (x != y)
+                    B[2][2][y][x] += v;
+                }
+            }
+          }
+
+          int needed[3], nneeded = 0;
+          if (need0)
+            needed[nneeded++] = 0;
+          if (need1)
+            needed[nneeded++] = 1;
+          if (need2)
+            needed[nneeded++] = 2;
+          double OO[3][3] = {};
+          for (int a = 0; a < nneeded; ++a) {
+            const int ca = needed[a];
+            double rowsum[3][3] = {};
+            for (int b = 0; b < nneeded; ++b) {
+              const int cb = needed[b];
+              add_hess_3x3(Ht, n3, at[ca], at[cb], B[ca][cb], false);
+              for (int x = 0; x < 3; ++x)
+                for (int y = 0; y < 3; ++y)
+                  rowsum[x][y] += B[ca][cb][x][y];
+            }
+            double neg[3][3];
+            for (int x = 0; x < 3; ++x)
+              for (int y = 0; y < 3; ++y) {
+                neg[x][y] = -rowsum[x][y];
+                OO[x][y] += rowsum[x][y];
+              }
+            add_hess_3x3(Ht, n3, at[ca], qc.omit, neg, false);
+            add_hess_3x3(Ht, n3, qc.omit, at[ca], neg, true);
+          }
+          add_hess_3x3(Ht, n3, qc.omit, qc.omit, OO, false);
+        }
+      });
+  Kokkos::fence();
+  for (int t = 0; t < nthr; ++t)
+    for (size_t i = 0; i < size_t(n3) * n3; ++i)
+      H[i] += H_loc[t][i];
 }
 
 } // namespace kint::host::detail

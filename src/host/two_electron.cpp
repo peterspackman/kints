@@ -234,6 +234,31 @@ void TwoElectron::mixed_basis_jk(const std::vector<Shell> &D_shells, bool D_pure
                     threshold, omega);
 }
 
+void TwoElectron::general_k(const double *D, double *K, double threshold, double omega) const {
+  md_general_k(m_impl->ao_shells, m_impl->ao_pure, D, K, threshold, omega);
+}
+
+void TwoElectron::jk_grad_matrices(const double *D_j, const std::vector<const double *> &D_k,
+                                   double *J_out, const std::vector<double *> &K_out,
+                                   double threshold, double omega) const {
+  md_jk_grad_matrices(m_impl->ao_shells, m_impl->ao_pure, D_j, D_k, J_out, K_out, threshold, omega);
+}
+
+void TwoElectron::jk_derivative_fock(const double *Pt, const double *Pa, const double *Pb,
+                                     double jf, double kf, const std::vector<int> &shell_atom,
+                                     int natom, double *F_a, double *F_b, double threshold,
+                                     double omega) const {
+  md_jk_derivative_fock(m_impl->ao_shells, m_impl->ao_pure, Pt, Pa, Pb, jf, kf, shell_atom, natom,
+                        F_a, F_b, threshold, omega);
+}
+
+void TwoElectron::jk_hessian(const double *Pt, const double *Pa, const double *Pb, double jf,
+                             double kf, const std::vector<int> &shell_atom, int natom, double *H,
+                             double threshold, double omega) const {
+  md_jk_hessian(m_impl->ao_shells, m_impl->ao_pure, Pt, Pa, Pb, jf, kf, shell_atom, natom, H,
+                threshold, omega);
+}
+
 void TwoElectron::coulomb_3c_gradient(const double *G, int s0, int s1, double *grad) const {
   const auto aux = m_impl->aux_range(s0, s1);
   const int n = nbf();

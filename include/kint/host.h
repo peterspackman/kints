@@ -323,6 +323,22 @@ public:
   void mixed_basis_jk(const std::vector<Shell> &D_shells, bool D_pure, const double *D,
                       bool with_coulomb, double *G, double threshold = 1e-12,
                       double omega = 0.0) const;
+  // Exchange matrix K(p, q) = sum_{rs} (pr|qs) D(r, s) for an arbitrary (non-symmetric) D.
+  void general_k(const double *D, double *K, double threshold = 1e-12, double omega = 0.0) const;
+  // Uncontracted 4c nuclear-derivative J/K matrices:
+  //   J_out[x](a, b)    = sum_{cd} (d/dR_{a,x} a b | c d) D_j(c, d)  [n, n, 3] (if D_j & J_out non-null)
+  //   K_out[m][x](a, c) = sum_{bd} (d/dR_{a,x} a b | c d) D_k[m](b, d) [n, n, 3] (non-symmetric D_k ok)
+  void jk_grad_matrices(const double *D_j, const std::vector<const double *> &D_k, double *J_out,
+                        const std::vector<double *> &K_out, double threshold = 1e-12,
+                        double omega = 0.0) const;
+  // Exact 4c skeleton Fock derivatives F^X [n, n, 3*natom] (F_b/Pb null for restricted).
+  void jk_derivative_fock(const double *Pt, const double *Pa, const double *Pb, double jf,
+                          double kf, const std::vector<int> &shell_atom, int natom, double *F_a,
+                          double *F_b, double threshold = 1e-12, double omega = 0.0) const;
+  // Exact 4c skeleton Hessian H [3*natom, 3*natom] (Pb null for restricted).
+  void jk_hessian(const double *Pt, const double *Pa, const double *Pb, double jf, double kf,
+                  const std::vector<int> &shell_atom, int natom, double *H,
+                  double threshold = 1e-12, double omega = 0.0) const;
   // sum_abP G_abP d(ab|P)/dR over the aux shells [s0, s1), G as
   // n x n x (their functions): per AO shell then per aux shell of the range,
   // (nshell + s1 - s0) x 3 column-major.
