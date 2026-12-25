@@ -3,9 +3,10 @@
 
 Emits headers under include/kint/generated/:
 
-  rints.h            Hermite Coulomb integrals R_tuv(alpha, PQ) for t+u+v <= L,
+  rints_<L>.h        Hermite Coulomb integrals R_tuv(alpha, PQ) for t+u+v <= L,
                      straight-line McMurchie-Davidson recursion, one
                      specialisation per L, plus its exact FMA count.
+  rints.h            Includes rints_0.h up to rints_<KINT_RINTS_MAX_L>.h.
   solid_harmonics.h  Real solid harmonics as sparse (m, cartesian, coeff)
                      tables, normalised as r^l Y_lm, order m = -l..l.
 

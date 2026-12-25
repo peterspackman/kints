@@ -123,13 +123,12 @@ public:
   // no), the overlap fit's B (nbf x nbf) and Q^X C_o (QxCo, nbf x 3 natom
   // no, or null): H (3 natom x 3 natom), F (nbf x 3 no 3 natom) and the
   // integrand e per grid point (cosx_grid's order, or null); fp32: the
-  // integrals in fp32. Device backends only.
+  // integrals in fp32.
   void cosx_hessian_terms(const double *Co, int no, const double *B, const double *QxCo,
                           double threshold, double omega, bool fp32, double *H, double *F,
                           double *e) const;
   // d S_num / dX Y on the current level's grid
   // (kint::COSXPlan::overlap_derivatives): Y nbf x nc, dSY nbf x nc 3 natom.
-  // Device backends only.
   void cosx_overlap_derivatives(const double *Y, int nc, double *dSY) const;
   // The current level's COSX grid: x, y, z, w per point (4 x npoints,
   // column-major) and each point's atom.

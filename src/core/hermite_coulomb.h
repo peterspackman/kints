@@ -1,7 +1,7 @@
 #pragma once
 // The Hermite Coulomb integrals R_tuv (the generated recursions of
-// kint/generated/rints.h, the largest header kint has; included only by
-// the kernels that need it).
+// kint/generated/rints.h, the largest headers kint has; included only by
+// the kernels that need them).
 #include "core/kernels_common.h"
 #include <kint/generated/rints.h>
 

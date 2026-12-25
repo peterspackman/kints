@@ -758,7 +758,7 @@ void DFPlan::K(const Matrix &C, Matrix &K) const {
   if (!ozk) {
     // When B is moderately dense (>25% of the AO triangle), L3-tiled dense
     // unpack + BLAS dgemm(C^T T) + symmetric dsyrk(X^T X) runs at full BLAS
-    // AVX-512 throughput (~2-3x faster than scalar-scattered contract_packed).
+    // throughput, which the scattered contract_packed cannot.
     const size_t tri = size_t(nbf) * (nbf + 1) / 2;
     if (size_t(im.cp.npf) * 4 >= tri) {
       const size_t per_aux = size_t(8) * (size_t(nbf) * nbf + size_t(nbf) * nocc);

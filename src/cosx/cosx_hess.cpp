@@ -8,7 +8,7 @@
 #include <kint/linalg.h>
 #include <stdexcept>
 
-// The COSX exchange Hessian's grid terms on device backends. The grid is
+// The COSX exchange Hessian's grid terms. The grid is
 // taken in chunks of whole batches; within one, every array is point-fastest
 // (see kernels_cosx_hess.h) and the derivatives with the points moving with
 // their atoms come from projecting the per-point vectors indexed by a

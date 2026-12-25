@@ -2,11 +2,11 @@
 
 Gaussian integrals and the operations built on them (Coulomb and exchange
 matrices, density fitting, seminumerical exchange, DFT exchange-correlation,
-and their nuclear gradients), written once in C++20 and Kokkos and run on
+and their nuclear gradients and Hessian terms), written once in C++20 and Kokkos and run on
 NVIDIA GPUs (CUDA), AMD GPUs (HIP) or CPUs (OpenMP with explicit SIMD).
 
 The interface works at the level a quantum chemistry program needs: give it
-a basis and a density, get back J, K, V_xc or a gradient. It does not hand
+a basis and a density, get back J, K, V_xc, a gradient or a Hessian term. It does not hand
 out shell quartets one at a time. Everything is planned once per geometry
 (shell pairs sorted by class, screening data, device uploads, workspace),
 after which each call is a sequence of kernel launches and vendor GEMMs.
@@ -20,17 +20,24 @@ the API will change.
 Shells up to l = 4 (g) in the orbital basis and l = 6 (i) in auxiliary
 bases, Cartesian or spherical.
 
-| | Energy / matrix | Nuclear gradient |
-|---|---|---|
-| Overlap, kinetic, nuclear attraction (point charges) | yes | yes |
-| Multipole moments to order 4 | yes | |
-| Effective core potentials (semilocal and local) | yes | |
-| Two- and three-centre Coulomb, (P\|Q) and (ab\|P) | yes | yes |
-| Four-centre Coulomb and exchange, J[D] and K[D] | yes | yes |
-| Density-fitted J (split-RI-J, nothing stored) and K | yes | yes |
-| Seminumerical (COSX) exchange | yes | yes |
-| DFT exchange-correlation: LDA, GGA, meta-GGA | yes | yes |
-| VV10 nonlocal correlation | yes | yes |
+| | Energy / matrix | Nuclear gradient | Hessian terms |
+|---|---|---|---|
+| Overlap, kinetic, nuclear attraction (point charges) | yes | yes | yes |
+| Multipole moments to order 4 | yes | | |
+| Effective core potentials (semilocal and local) | yes | | |
+| Two- and three-centre Coulomb, (P\|Q) and (ab\|P) | yes | yes | yes |
+| Four-centre Coulomb and exchange, J[D] and K[D] | yes | yes | yes |
+| Density-fitted J (split-RI-J, nothing stored) and K | yes | yes | |
+| Seminumerical (COSX) exchange | yes | yes | yes |
+| DFT exchange-correlation: LDA, GGA, meta-GGA | yes | yes | yes |
+| VV10 nonlocal correlation | yes | yes | |
+
+Hessian terms are the second derivatives at fixed orbitals, with the Fock
+matrix derivatives and the exchange-correlation response that a
+coupled-perturbed SCF needs. Solving those equations is left to the caller.
+Density-fitted Hessians are assembled from the two- and three-centre terms.
+The two- to four-centre Coulomb ones run on the CPU in every build; the
+rest run on the device.
 
 The two-electron integrals also come in a long-range form,
 erf(ω r₁₂)/r₁₂, for range-separated hybrids. The exchange-correlation
@@ -76,6 +83,7 @@ Options:
 | `KINT_BUILD_TESTS` | ON | tests (fetches Catch2, libcint and libxc) |
 | `KINT_BUILD_BENCH` | ON | benchmarks |
 | `KINT_DEV_MAX_L` | 6 | highest l of the compiled four-centre device classes |
+| `KINT_USE_CCACHE` | OFF | compile through ccache when it is found |
 
 ### Using it from another CMake project
 
@@ -132,15 +140,16 @@ include/kint/        public API: one header per operation, plus host.h
 include/kint/core/   Boys function, Rys roots, Hermite tables, SIMD, workspace
 include/kint/generated/   generated headers (checked in)
 src/core/            basis, Boys/Rys tables, shared kernel building blocks
-src/integrals/       one-electron, (P|Q), (ab|P) and their gradients
+src/integrals/       one-electron, (P|Q), (ab|P) and their derivatives
 src/ecp/             effective core potentials
 src/eri/             four-centre J, K and gradients (host and device kernels)
 src/df/              density fitting
-src/cosx/            seminumerical exchange
-src/xc/              functionals, XC matrix and gradient, VV10
+src/cosx/            seminumerical exchange, its gradient and Hessian terms
+src/xc/              functionals, XC matrix, gradient, response, Hessian terms, VV10
 src/grid/            molecular grids
 src/linalg/          BLAS/LAPACK wrappers per backend, Ozaki GEMM
-src/host/            the kint::host facade
+src/host/            the kint::host facade, and the CPU-only derivative integrals
+                     behind it (md_integrals)
 codegen/             kernel generator
 cmake/               kernel instantiation lists and compile-cost tables
 tests/, bench/
@@ -163,8 +172,9 @@ Two layers produce the kernels.
 **Generated recursions (`codegen/kintgen.py`).** A standalone Python script,
 standard library only, writes the headers in `include/kint/generated/`:
 
-- `rints.h`: the Hermite Coulomb integrals R_tuv up to t+u+v = 17, as
-  straight-line code, one function per total angular momentum. They come from
+- `rints_0.h` to `rints_17.h`, included through `rints.h`: the Hermite
+  Coulomb integrals R_tuv up to t+u+v = 17, as straight-line code, one
+  file and function per total angular momentum. They come from
   the McMurchie-Davidson recursion
   R^n_{t+1,u,v} = t R^{n+1}_{t-1,u,v} + X R^{n+1}_{t,u,v}, with every
   intermediate evaluated once and in dependency order. The generator also
@@ -181,7 +191,7 @@ changing the generator, run `cmake --build build --target kint_codegen` (or
 **Per-class instantiation (`cmake/KintKernels.cmake`).** The integral
 kernels are C++ templates on the angular momenta of their shells (and on
 precision and Cartesian/spherical). Each angular momentum class compiles to
-code with fixed loop bounds, fixed array sizes and the matching `rints.h`
+code with fixed loop bounds, fixed array sizes and the matching R_tuv
 recursion. `kint_kernel_sources()` lists the classes each family needs, for
 example every (la, lb, lc, ld) with l ≤ 4 for four-centre integrals. It then
 writes explicit-instantiation files into the build tree:

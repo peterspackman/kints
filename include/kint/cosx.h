@@ -80,7 +80,7 @@ public:
   // A shell pair is skipped on a batch when its charge bound times the
   // largest magnitude of the vectors it meets on each of its shells is
   // below threshold. fp32: the integrals and their derivatives in fp32
-  // (their contractions in fp64). Device backends only.
+  // (their contractions in fp64).
   struct HessianTerms {
     Matrix H, F;
     Kokkos::View<double *, MemSpace> e;
