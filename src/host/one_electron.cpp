@@ -1,20 +1,149 @@
 #include "host/common.h"
 #include "host/md_integrals.h"
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <exception>
 #include <kint/integrals.h>
+#include <mutex>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include <stdexcept>
 
-// kint::host::initialize and the one-electron integrals.
+// kint::host::initialize, host parallel_for, and the one-electron integrals.
 namespace kint::host {
 
 using namespace detail;
 
+namespace {
+thread_local int tl_parallel_depth = 0;
+std::once_flag g_init_flag;
+} // namespace
+
 bool fp64_weak() { return kint::device_fp64_weak; }
 
-void initialize() {
-  if (!Kokkos::is_initialized() && !Kokkos::is_finalized()) {
-    Kokkos::initialize();
-    std::atexit([] { Kokkos::finalize(); });
+bool is_initialized() { return Kokkos::is_initialized(); }
+
+void initialize(int nthreads) {
+  if (tl_parallel_depth > 0
+#ifdef _OPENMP
+      || omp_in_parallel()
+#endif
+  ) {
+    throw std::runtime_error("kint::host::initialize called inside a parallel region");
   }
+  if (Kokkos::is_initialized() || Kokkos::is_finalized())
+    return;
+  std::call_once(g_init_flag, [nthreads]() {
+    if (!Kokkos::is_initialized() && !Kokkos::is_finalized()) {
+      Kokkos::InitializationSettings settings;
+      if (nthreads > 0) {
+        settings.set_num_threads(nthreads);
+#ifdef _OPENMP
+        omp_set_num_threads(nthreads);
+#endif
+      }
+      Kokkos::initialize(settings);
+#ifdef _OPENMP
+      const int actual = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+      omp_set_num_threads(actual);
+#endif
+      std::atexit([] {
+        if (Kokkos::is_initialized() && !Kokkos::is_finalized())
+          Kokkos::finalize();
+      });
+    }
+  });
+}
+
+int concurrency() {
+  if (!Kokkos::is_initialized())
+    initialize();
+  return std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+}
+
+int thread_id() {
+#ifdef KOKKOS_ENABLE_OPENMP
+  if constexpr (std::is_same_v<Kokkos::DefaultHostExecutionSpace, Kokkos::OpenMP>) {
+    return omp_get_thread_num();
+  }
+#endif
+  return 0;
+}
+
+bool in_parallel() {
+  if (tl_parallel_depth > 0)
+    return true;
+#ifdef _OPENMP
+  return omp_in_parallel() != 0;
+#else
+  return false;
+#endif
+}
+
+void parallel_for(size_t n, void (*fn)(size_t, void *), void *ctx, int max_threads) {
+  if (n == 0)
+    return;
+  if (in_parallel()) {
+    ++tl_parallel_depth;
+    struct DepthGuard {
+      ~DepthGuard() { --tl_parallel_depth; }
+    } guard;
+    for (size_t i = 0; i < n; ++i)
+      fn(i, ctx);
+    return;
+  }
+  initialize();
+  const int conc = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+  const int eff_threads = (max_threads > 0) ? std::min(conc, max_threads) : conc;
+  if (n == 1 || eff_threads <= 1) {
+    ++tl_parallel_depth;
+    struct DepthGuard {
+      ~DepthGuard() { --tl_parallel_depth; }
+    } guard;
+    for (size_t i = 0; i < n; ++i)
+      fn(i, ctx);
+    return;
+  }
+
+  std::exception_ptr first_exc;
+  std::mutex exc_mtx;
+  std::atomic<bool> failed{false};
+
+  auto run_item = [&](const size_t i) {
+    if (failed.load(std::memory_order_relaxed))
+      return;
+    ++tl_parallel_depth;
+    struct DepthGuard {
+      ~DepthGuard() { --tl_parallel_depth; }
+    } guard;
+    try {
+      fn(i, ctx);
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(exc_mtx);
+      if (!first_exc) {
+        first_exc = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+  };
+
+#ifdef _OPENMP
+  if (eff_threads < conc) {
+#pragma omp parallel for schedule(dynamic) num_threads(eff_threads)
+    for (size_t i = 0; i < n; ++i)
+      run_item(i);
+  } else
+#endif
+  {
+    using HostDynPolicy =
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace, Kokkos::Schedule<Kokkos::Dynamic>>;
+    Kokkos::parallel_for("kint::host::parallel_for", HostDynPolicy(0, n), run_item);
+    Kokkos::fence();
+  }
+  if (first_exc)
+    std::rethrow_exception(first_exc);
 }
 
 struct OneElectron::Impl {

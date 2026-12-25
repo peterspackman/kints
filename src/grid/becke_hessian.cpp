@@ -488,7 +488,7 @@ Matrix MolecularGrid::becke_weight_gradient(const Kokkos::View<const double *, M
     az[C] = gd.atoms(C, 2);
   }
 #ifdef _OPENMP
-  const int nt = omp_get_max_threads();
+  const int nt = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
 #else
   const int nt = 1;
 #endif

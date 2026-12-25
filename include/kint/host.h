@@ -3,8 +3,10 @@
 // matrices (host memory) out. Nothing here needs Kokkos or the device
 // toolchain, so a caller links kint::host without compiling device code.
 #include <array>
+#include <cstddef>
 #include <kint/ecp.h>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 namespace kint::host {
@@ -24,9 +26,28 @@ struct Atom {
   std::array<double, 3> r{0, 0, 0}; // bohr
 };
 
-// Starts the device runtime if the caller has not; it is shut down at exit.
-// Every other entry point calls this, so calling it is optional.
-void initialize();
+// Starts the runtime with at most `nthreads` host threads (<= 0: runtime
+// default); shut down at exit. Thread-safe via call_once; throws if called
+// inside a parallel_for region. Every other entry point calls this.
+void initialize(int nthreads = 0);
+bool is_initialized();
+// Number of host worker threads in the Kokkos host execution space.
+int concurrency();
+// Current host worker index in [0, concurrency()).
+int thread_id();
+// True while the calling thread is inside kint::host::parallel_for.
+bool in_parallel();
+// Dynamic host parallel_for over [0, n) using Kokkos's host execution space.
+// max_threads > 0 caps concurrency for memory-bound loops. Nested calls run
+// inline on the calling thread; the first exception is captured and rethrown.
+void parallel_for(size_t n, void (*fn)(size_t, void *), void *ctx, int max_threads = 0);
+template <typename F>
+inline void parallel_for(size_t n, F &&f, int max_threads = 0) {
+  using Fn = std::remove_reference_t<F>;
+  parallel_for(
+      n, [](size_t i, void *p) { (*static_cast<Fn *>(p))(i); },
+      static_cast<void *>(std::addressof(f)), max_threads);
+}
 
 // Whether this build's device has an fp64 rate that is a small fraction of
 // its fp32 rate (consumer GPUs), where fp32 integrals pay; false on host

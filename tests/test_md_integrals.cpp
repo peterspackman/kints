@@ -679,3 +679,55 @@ TEST_CASE("4c general_k, jk_grad_matrices, jk_derivative_fock, and jk_hessian", 
     CHECK(ehu / bhu < 1e-7);
   }
 }
+
+TEST_CASE("kint::host::parallel_for nesting, thread_id, and exceptions", "[md]") {
+  host::initialize();
+  REQUIRE(host::is_initialized());
+  const int nc = host::concurrency();
+  REQUIRE(nc >= 1);
+  REQUIRE_FALSE(host::in_parallel());
+
+  // Basic parallel sum + nested parallel_for running inline + in_parallel/thread_id checks
+  std::vector<size_t> out(64, 0);
+  host::parallel_for(size_t(64), [&](size_t i) {
+    REQUIRE(host::in_parallel());
+    const int tid = host::thread_id();
+    REQUIRE(tid >= 0);
+    REQUIRE(tid < nc);
+    size_t acc = 0;
+    host::parallel_for(size_t(10), [&](size_t j) {
+      REQUIRE(host::in_parallel());
+      acc += i * 10 + j;
+    });
+    out[i] = acc;
+  });
+  REQUIRE_FALSE(host::in_parallel());
+  for (size_t i = 0; i < 64; ++i) {
+    size_t expected = 0;
+    for (size_t j = 0; j < 10; ++j)
+      expected += i * 10 + j;
+    CHECK(out[i] == expected);
+  }
+
+  // Exception propagation out of parallel_for
+  bool caught = false;
+  try {
+    host::parallel_for(size_t(32), [&](size_t i) {
+      if (i == 7)
+        throw std::runtime_error("boom");
+    });
+  } catch (const std::runtime_error &e) {
+    caught = (std::string(e.what()) == "boom");
+  }
+  CHECK(caught);
+  REQUIRE_FALSE(host::in_parallel());
+
+  // initialize() inside parallel_for throws
+  bool init_threw = false;
+  try {
+    host::parallel_for(size_t(4), [&](size_t) { host::initialize(1); });
+  } catch (const std::runtime_error &) {
+    init_threw = true;
+  }
+  CHECK(init_threw);
+}

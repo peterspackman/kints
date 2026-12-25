@@ -469,12 +469,13 @@ double XCPlan::vxc(const std::vector<Matrix> &D, std::vector<Matrix> &V,
       lap(im.t.functional);
     }
 #if !KINT_DEVICE && defined(_OPENMP)
-    if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+    const int max_nt = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+    if (int(im.chunks.size()) >= 4 && max_nt > 1) {
       const size_t cb = im.chunk_bytes(im.max_np, im.max_nf, 2);
       const int mem_cap = int((size_t(2) << 30) / std::max<size_t>(1, cb));
       linalg::SingleThreadBlas st_blas;
       if (st_blas.active && mem_cap >= 2) {
-        const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+        const int nt = std::min({max_nt, int(im.chunks.size()), mem_cap});
         if (int(im.host_ws.size()) < nt) {
           im.host_ws.reserve(nt);
           while (int(im.host_ws.size()) < nt)
@@ -1463,7 +1464,8 @@ void XCPlan::set_response_orbitals(const Matrix &Co, XCOptions::Precision precis
   const int ng = pol ? 3 : 1;
   const double lf = pol ? 1.0 : std::sqrt(2.0);
   bool did_set_par = false;
-  if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+  const int max_nt = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+  if (int(im.chunks.size()) >= 4 && max_nt > 1) {
     const size_t mp = size_t(im.max_np), mf = size_t(im.max_nf);
     const size_t ldx_m = size_t(nq) * mp;
     const size_t need =
@@ -1475,7 +1477,7 @@ void XCPlan::set_response_orbitals(const Matrix &Co, XCOptions::Precision precis
     linalg::SingleThreadBlas st_blas;
     if (st_blas.active && mem_cap >= 2) {
       did_set_par = true;
-      const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+      const int nt = std::min({max_nt, int(im.chunks.size()), mem_cap});
       std::vector<Workspace> tws;
       tws.reserve(nt);
       for (int t = 0; t < nt; ++t)
@@ -1708,7 +1710,8 @@ void response_impl(const Impl &im, const Matrix &Cx, Matrix &G) {
         {0, 0}, {a, b});
   };
 #if !KINT_DEVICE && defined(_OPENMP)
-  if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+  const int max_nt = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+  if (int(im.chunks.size()) >= 4 && max_nt > 1) {
     const int nbf = im.ao.nbf();
     const size_t mp = size_t(im.max_np), mf = size_t(im.max_nf);
     const size_t ldx_m = size_t(nq) * mp, ldf_m = size_t(nqf) * mp;
@@ -1728,7 +1731,7 @@ void response_impl(const Impl &im, const Matrix &Cx, Matrix &G) {
     const int mem_cap = int((size_t(2) << 30) / std::max<size_t>(1, ws_cap + g_bytes));
     linalg::SingleThreadBlas st_blas;
     if (st_blas.active && mem_cap >= 2) {
-      const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+      const int nt = std::min({max_nt, int(im.chunks.size()), mem_cap});
       std::vector<Workspace> tws;
       tws.reserve(nt);
       for (int t = 0; t < nt; ++t)
@@ -2096,7 +2099,8 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
 
 #if !KINT_DEVICE && defined(_OPENMP)
   bool did_chunk_parallel = false;
-  if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+  const int max_nt = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+  if (int(im.chunks.size()) >= 4 && max_nt > 1) {
     // Fused host path omits the 3 * np * nf intermediate C buffer.
     auto hbytes = [&](int np, int nf) {
       const size_t pf = size_t(np) * nf;
@@ -2114,7 +2118,7 @@ XCGradient XCPlan::gradient(const std::vector<Matrix> &D) const {
     linalg::SingleThreadBlas st_blas;
     if (st_blas.active && mem_cap >= 2) {
       did_chunk_parallel = true;
-      const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+      const int nt = std::min({max_nt, int(im.chunks.size()), mem_cap});
       std::vector<Workspace> tws;
       tws.reserve(nt);
       for (int t = 0; t < nt; ++t)

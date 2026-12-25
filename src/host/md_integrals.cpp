@@ -18,11 +18,7 @@ namespace kint::host::detail {
 namespace {
 
 inline int host_max_threads() {
-#ifdef _OPENMP
-  return std::max(1, omp_get_max_threads());
-#else
-  return 1;
-#endif
+  return std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
 }
 
 inline int host_thread_id() {

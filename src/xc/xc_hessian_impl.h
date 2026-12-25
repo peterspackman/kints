@@ -537,7 +537,8 @@ void XCPlan::Impl::hessian_impl(const Matrix &Co, int na, const std::vector<int>
 
 #if !KINT_DEVICE && defined(_OPENMP)
   bool did_hess_par = false;
-  if (int(im.chunks.size()) >= 4 && omp_get_max_threads() > 1) {
+  const int max_nt = std::max(1, Kokkos::DefaultHostExecutionSpace().concurrency());
+  if (int(im.chunks.size()) >= 4 && max_nt > 1) {
     const size_t thr_elems =
         per_point * P + size_t(im.max_np) * (n3 + (natom > 1 ? 6 * natom : 0)) +
         (want_f ? size_t(mf) * no * (m3 + n3) + size_t(nbf) * no * n3 : size_t(0)) +
@@ -548,7 +549,7 @@ void XCPlan::Impl::hessian_impl(const Matrix &Co, int na, const std::vector<int>
     linalg::SingleThreadBlas st_blas;
     if (st_blas.active && mem_cap >= 2) {
       did_hess_par = true;
-      const int nt = std::min({omp_get_max_threads(), int(im.chunks.size()), mem_cap});
+      const int nt = std::min({max_nt, int(im.chunks.size()), mem_cap});
       std::vector<ScratchBufs> bufs;
       std::vector<Matrix> Hts, Fts;
       bufs.reserve(nt);
